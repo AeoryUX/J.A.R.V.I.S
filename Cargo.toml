@@ -1,0 +1,8 @@
+[package]
+name = "jarvis"
+version = "0.1.0"
+edition = "2021"
+description = "AI Integrated with human life"
+license = "MIT"
+
+[dependencies]

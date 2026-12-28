@@ -27,6 +27,7 @@ out/
 
 # Rust/Tauri artifacts, if added later
 target/
+/target
 
 # Operating-system files
 .DS_Store
