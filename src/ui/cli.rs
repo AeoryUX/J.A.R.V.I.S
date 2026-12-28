@@ -24,18 +24,60 @@ impl ChatProvider for EchoProvider {
     }
 }
 
-/// Run the terminal loop with injectable buffered input and output streams.
+/// Run the terminal loop with the original offline presentation defaults.
 pub fn run_cli<P, R, W>(
     service: &mut ChatService<P>,
-    mut input_stream: R,
-    mut output_stream: W,
+    input_stream: R,
+    output_stream: W,
 ) -> io::Result<()>
 where
     P: ChatProvider,
     R: BufRead,
     W: Write,
 {
-    output_stream.write_all(STARTUP_BANNER.as_bytes())?;
+    run_cli_inner(service, input_stream, output_stream, STARTUP_BANNER, STATUS_TEXT)
+}
+
+/// Run the terminal loop with provider-specific status text.
+pub fn run_cli_with_status<P, R, W>(
+    service: &mut ChatService<P>,
+    input_stream: R,
+    output_stream: W,
+    status_label: &str,
+    status_detail: &str,
+) -> io::Result<()>
+where
+    P: ChatProvider,
+    R: BufRead,
+    W: Write,
+{
+    let startup_banner = format!(
+        "J.A.R.V.I.S. starter UI | Status: {}\nType /help for commands; exit or quit to stop.\n",
+        status_label
+    );
+    let status_text = format!("Status: {}; {}\n", status_label, status_detail);
+    run_cli_inner(
+        service,
+        input_stream,
+        output_stream,
+        &startup_banner,
+        &status_text,
+    )
+}
+
+fn run_cli_inner<P, R, W>(
+    service: &mut ChatService<P>,
+    mut input_stream: R,
+    mut output_stream: W,
+    startup_banner: &str,
+    status_text: &str,
+) -> io::Result<()>
+where
+    P: ChatProvider,
+    R: BufRead,
+    W: Write,
+{
+    output_stream.write_all(startup_banner.as_bytes())?;
     loop {
         output_stream.write_all(b"You > ")?;
         output_stream.flush()?;
@@ -65,7 +107,7 @@ where
                 continue;
             }
             "/status" => {
-                output_stream.write_all(STATUS_TEXT.as_bytes())?;
+                output_stream.write_all(status_text.as_bytes())?;
                 output_stream.flush()?;
                 continue;
             }
@@ -77,9 +119,14 @@ where
             _ => {}
         }
 
-        let response = service
-            .chat(message)
-            .map_err(|error| io::Error::new(io::ErrorKind::Other, error))?;
+        let response = match service.chat(message) {
+            Ok(response) => response,
+            Err(error) => {
+                write!(output_stream, "J.A.R.V.I.S. > Error: {}\n", error)?;
+                output_stream.flush()?;
+                continue;
+            }
+        };
         write!(output_stream, "J.A.R.V.I.S. > {}\n", response)?;
         output_stream.flush()?;
     }
