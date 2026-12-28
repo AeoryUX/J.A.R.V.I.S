@@ -9,7 +9,7 @@ use crate::core::chat::{ChatError, ChatProvider, Message};
 
 pub const DEFAULT_LM_STUDIO_URL: &str = "http://localhost:1234";
 const DEFAULT_SYSTEM_PROMPT: &str = "You are J.A.R.V.I.S., a helpful local assistant.";
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Chat provider for a local LM Studio OpenAI-compatible endpoint.
