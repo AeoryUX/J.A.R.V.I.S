@@ -59,6 +59,41 @@ class CliTests(unittest.TestCase):
             2,
         )
 
+    def test_help_command_lists_commands_without_calling_provider(self) -> None:
+        provider = FakeProvider()
+        input_stream = io.StringIO("/help\nquit\n")
+        output_stream = io.StringIO()
+
+        run_cli(
+            ChatService(provider),
+            input_stream=input_stream,
+            output_stream=output_stream,
+        )
+
+        self.assertEqual(provider.calls, [])
+        output = output_stream.getvalue()
+        self.assertIn("J.A.R.V.I.S. starter UI", output)
+        self.assertIn("Status: offline", output)
+        self.assertIn("You > ", output)
+        for command in ("/help", "/status", "/clear", "exit", "quit"):
+            self.assertIn(command, output)
+
+    def test_status_command_reports_offline_without_calling_provider(self) -> None:
+        provider = FakeProvider()
+        input_stream = io.StringIO("/status\nquit\n")
+        output_stream = io.StringIO()
+
+        run_cli(
+            ChatService(provider),
+            input_stream=input_stream,
+            output_stream=output_stream,
+        )
+
+        self.assertEqual(provider.calls, [])
+        output = output_stream.getvalue()
+        self.assertIn("Status: offline", output)
+        self.assertIn("no network or API key required", output)
+
     def test_offline_echo_provider_handles_message(self) -> None:
         input_stream = io.StringIO("Hello offline\nquit\n")
         output_stream = io.StringIO()

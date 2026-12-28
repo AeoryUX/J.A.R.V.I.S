@@ -8,6 +8,24 @@ from typing import TextIO
 from jarvis.core.chat import ChatService
 
 
+STARTUP_BANNER = (
+    "J.A.R.V.I.S. starter UI | Status: offline\n"
+    "Type /help for commands; exit or quit to stop.\n"
+)
+HELP_TEXT = (
+    "Commands:\n"
+    "  /help   Show this help\n"
+    "  /status Show offline status\n"
+    "  /clear  Clear the terminal\n"
+    "  exit    Stop the chat\n"
+    "  quit    Stop the chat\n"
+)
+STATUS_TEXT = "Status: offline; no network or API key required.\n"
+# ANSI clear-screen and cursor-home sequences work without a subprocess or
+# third-party terminal dependency.
+CLEAR_SCREEN = "\033[2J\033[H"
+
+
 class EchoProvider:
     """Offline demo provider that echoes the latest user message."""
 
@@ -26,11 +44,9 @@ def run_cli(
     input_stream = sys.stdin if input_stream is None else input_stream
     output_stream = sys.stdout if output_stream is None else output_stream
 
-    output_stream.write(
-        "J.A.R.V.I.S. offline chat. Type 'exit' or 'quit' to stop.\n"
-    )
+    output_stream.write(STARTUP_BANNER)
     while True:
-        output_stream.write("> ")
+        output_stream.write("You > ")
         output_stream.flush()
         line = input_stream.readline()
         if line == "":
@@ -38,14 +54,27 @@ def run_cli(
             return
 
         message = line.strip()
-        if message.lower() in {"exit", "quit"}:
+        command = message.lower()
+        if command in {"exit", "quit"}:
             return
         if not message:
             output_stream.write("Please enter a non-blank message.\n")
             continue
+        if command == "/help":
+            output_stream.write(HELP_TEXT)
+            output_stream.flush()
+            continue
+        if command == "/status":
+            output_stream.write(STATUS_TEXT)
+            output_stream.flush()
+            continue
+        if command == "/clear":
+            output_stream.write(CLEAR_SCREEN)
+            output_stream.flush()
+            continue
 
         response = service.chat(message)
-        output_stream.write(f"{response}\n")
+        output_stream.write(f"J.A.R.V.I.S. > {response}\n")
         output_stream.flush()
 
 
