@@ -6,3 +6,5 @@ description = "AI Integrated with human life"
 license = "MIT"
 
 [dependencies]
+eframe = { version = "=0.38.1", default-features = false, features = ["glow", "default_fonts", "clipboard", "links", "system_fonts"] }
+egui = "=0.38.1"

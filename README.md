@@ -1,7 +1,7 @@
 # J.A.R.V.I.S.
 AI Integrated with human life
 
-A lightweight local assistant shell written in pure Rust with zero external crates. It supports a local LM Studio model through an OpenAI-compatible HTTP endpoint and an offline echo provider for demos and tests.
+A lightweight local assistant shell written in Rust. The core, LM Studio provider, and local web server use only `std`; the native desktop interface uses `eframe` and `egui` 0.38.1. J.A.R.V.I.S. supports a local LM Studio model through an OpenAI-compatible HTTP endpoint and an offline echo provider for demos and tests.
 
 ## Configuration
 
@@ -21,15 +21,30 @@ Previous `<think>...</think>` and channel-thought blocks are removed from assist
 cargo test
 ```
 
-## Run the LM Studio web UI
+## Run the native desktop UI
 
-Start LM Studio with a model loaded, then run:
+Start LM Studio with a model loaded, then run either command; the native window is the default when no UI flag is supplied:
 
 ```text
+cargo run -- --gui
 cargo run
 ```
 
-`cargo run -- --lm-studio` explicitly selects the same LM Studio mode. Open <http://127.0.0.1:8080>. The server uses only `std::net::TcpListener` and serves the single-page HTML/CSS/JS interface and the `POST /api/chat` endpoint.
+Use offline echo mode without a running LM Studio server:
+
+```text
+cargo run -- --gui --offline
+```
+
+The dark desktop interface includes Assistant and Coding tabs, message history, Enter-to-send, Clear, and a provider status indicator. AI requests run on a background thread so the window remains responsive while LM Studio is generating a reply.
+
+## Run the LM Studio web UI
+
+```text
+cargo run -- --web --lm-studio
+```
+
+Open <http://127.0.0.1:8080>. The server uses only `std::net::TcpListener` and serves the single-page HTML/CSS/JS interface and the `POST /api/chat` endpoint.
 
 Example PowerShell configuration:
 
@@ -37,7 +52,7 @@ Example PowerShell configuration:
 $env:LM_STUDIO_URL = "http://localhost:1234"
 $env:LM_STUDIO_MODEL = "your-model-id-here" # optional
 $env:JARVIS_THINKING = "true"               # optional
-cargo run
+cargo run -- --web
 ```
 
 The chat endpoint accepts `{"message":"Hello"}` and returns `{"response":"..."}`. Connection and timeout errors are returned as readable chat errors rather than panics.
@@ -47,15 +62,15 @@ The chat endpoint accepts `{"message":"Hello"}` and returns `{"response":"..."}`
 Use the built-in `EchoProvider` without a running LM Studio server:
 
 ```text
-cargo run -- --offline
+cargo run -- --web --offline
 ```
 
 ## Run the terminal UI
 
-LM Studio mode (the default):
+LM Studio mode:
 
 ```text
-cargo run -- --cli
+cargo run -- --cli --lm-studio
 ```
 
 Offline echo mode:
@@ -64,12 +79,13 @@ Offline echo mode:
 cargo run -- --cli --offline
 ```
 
-You can also explicitly select LM Studio with `cargo run -- --cli --lm-studio`. The terminal interface supports `/help`, `/status`, `/clear`, `exit`, and `quit`.
+The terminal interface supports `/help`, `/status`, `/clear`, `exit`, and `quit`.
 
 ## Project layout
 
 - `src/core/` — UI-independent configuration and chat orchestration.
 - `src/providers/lm_studio.rs` — std-only LM Studio HTTP/JSON provider.
+- `src/ui/desktop.rs` — native eframe/egui desktop presentation and background request worker.
 - `src/ui/cli.rs` — terminal presentation and offline echo adapter.
 - `src/ui/web.rs` — local web presentation and HTTP endpoint.
-- `src/main.rs` — provider and web/CLI mode selection.
+- `src/main.rs` — provider and desktop/web/CLI mode selection.

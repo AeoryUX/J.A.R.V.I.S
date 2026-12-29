@@ -3,27 +3,30 @@ use std::io;
 use jarvis::core::chat::{ChatProvider, ChatService};
 use jarvis::providers::lm_studio::LmStudioProvider;
 use jarvis::ui::cli::{run_cli_with_status, EchoProvider};
-use jarvis::ui::web;
+use jarvis::ui::{desktop, web};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
+    Desktop,
     Web,
     Cli,
 }
 
 fn main() -> io::Result<()> {
-    let mut cli = false;
+    let mut mode = None;
     let mut offline = false;
     for argument in std::env::args().skip(1) {
         match argument.as_str() {
-            "--cli" => cli = true,
+            "--gui" => set_mode(&mut mode, Mode::Desktop)?,
+            "--web" => set_mode(&mut mode, Mode::Web)?,
+            "--cli" => set_mode(&mut mode, Mode::Cli)?,
             "--offline" => offline = true,
             "--lm-studio" => offline = false,
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!(
-                        "Unknown argument: {}. Use --cli, --offline, or --lm-studio.",
+                        "Unknown argument: {}. Use --gui, --web, --cli, --offline, or --lm-studio.",
                         argument
                     ),
                 ));
@@ -31,7 +34,8 @@ fn main() -> io::Result<()> {
         }
     }
 
-    let mode = if cli { Mode::Cli } else { Mode::Web };
+    // The native desktop is the default; explicit flags retain the other UIs.
+    let mode = mode.unwrap_or(Mode::Desktop);
     if offline {
         run_with_provider(
             mode,
@@ -49,7 +53,21 @@ fn main() -> io::Result<()> {
     }
 }
 
-fn run_with_provider<P: ChatProvider>(
+fn set_mode(mode: &mut Option<Mode>, requested: Mode) -> io::Result<()> {
+    if let Some(current) = *mode {
+        if current != requested {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Choose only one of --gui, --web, or --cli.",
+            ));
+        }
+    } else {
+        *mode = Some(requested);
+    }
+    Ok(())
+}
+
+fn run_with_provider<P: ChatProvider + Send + 'static>(
     mode: Mode,
     provider: P,
     status_label: &str,
@@ -57,6 +75,7 @@ fn run_with_provider<P: ChatProvider>(
 ) -> io::Result<()> {
     let service = ChatService::new(provider);
     match mode {
+        Mode::Desktop => desktop::run(service, status_label, status_detail),
         Mode::Web => web::run(service, status_label, status_detail),
         Mode::Cli => run_terminal(service, status_label, status_detail),
     }
