@@ -6,7 +6,10 @@
 
 use std::f32::consts::{PI, TAU};
 use std::io;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -15,11 +18,16 @@ use eframe::egui::{
     Modifiers, Painter, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
 };
 
-use crate::core::chat::{ChatError, ChatProvider, ChatService};
-use crate::providers::openai_compat::{ConnectionConfig, OpenAiCompatProvider, ProviderPreset};
+use crate::core::chat::{ChatError, ChatProvider, ChatService, Message, StreamCompletion};
+use crate::core::memory::{self, NoteContext, VaultNote};
+use crate::providers::openai_compat::{
+    CompatibilityReport, CompatibilityStatus, ConnectionConfig, OpenAiCompatProvider,
+    ProviderPreset, ReasoningEffort, DEFAULT_SYSTEM_PROMPT,
+};
 use crate::ui::cli::EchoProvider;
 
 const REPAINT_INTERVAL: Duration = Duration::from_millis(50);
+const BOOT_DURATION: Duration = Duration::from_secs(5);
 const TEST_CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
 const COPY_FEEDBACK_DURATION: Duration = Duration::from_millis(1800);
 const CHAT_COLUMN_MAX_WIDTH: f32 = 820.0;
@@ -71,12 +79,22 @@ const ERROR_TEXT: Color32 = Color32::from_rgb(253, 164, 175);
 
 /// Type-erased runner so the worker thread can swap `ChatService<P>` implementations live.
 trait ChatRunner: Send {
-    fn run_chat(&mut self, message: &str) -> Result<String, ChatError>;
+    fn run_chat_stream(
+        &mut self,
+        messages: Vec<Message>,
+        on_delta: &mut dyn FnMut(String),
+        cancel: Arc<AtomicBool>,
+    ) -> Result<StreamCompletion, ChatError>;
 }
 
 impl<P: ChatProvider + Send> ChatRunner for ChatService<P> {
-    fn run_chat(&mut self, message: &str) -> Result<String, ChatError> {
-        self.chat(message)
+    fn run_chat_stream(
+        &mut self,
+        messages: Vec<Message>,
+        on_delta: &mut dyn FnMut(String),
+        cancel: Arc<AtomicBool>,
+    ) -> Result<StreamCompletion, ChatError> {
+        self.chat_stream_with_messages(messages, on_delta, cancel)
     }
 }
 
@@ -124,12 +142,57 @@ where
         let mut runner: Box<dyn ChatRunner> = Box::new(service);
         while let Ok(command) = command_rx.recv() {
             match command {
-                WorkerCommand::Chat { id, message } => {
-                    let result = runner.run_chat(&message);
+                WorkerCommand::Chat {
+                    request_id,
+                    target,
+                    messages,
+                    cancel,
+                } => {
                     if worker_event_tx
-                        .send(WorkerEvent::ChatResult { id, result })
+                        .send(WorkerEvent::Started { request_id, target })
                         .is_err()
                     {
+                        break;
+                    }
+                    let started = Instant::now();
+                    let mut chars = 0usize;
+                    let result = {
+                        let callback_event_tx = worker_event_tx.clone();
+                        let callback_cancel = cancel.clone();
+                        let mut callback = |text: String| {
+                            chars += text.chars().count();
+                            if callback_event_tx
+                                .send(WorkerEvent::Delta {
+                                    request_id,
+                                    target,
+                                    text,
+                                })
+                                .is_err()
+                            {
+                                callback_cancel.store(true, Ordering::Relaxed);
+                            }
+                        };
+                        runner.run_chat_stream(messages, &mut callback, cancel.clone())
+                    };
+                    let cancelled = cancel.load(Ordering::Relaxed);
+                    let event = match result {
+                        Ok(completion) if completion.cancelled || cancelled => {
+                            WorkerEvent::Cancelled { request_id, target }
+                        }
+                        Ok(_) => WorkerEvent::Finished {
+                            request_id,
+                            target,
+                            elapsed_ms: started.elapsed().as_millis() as u64,
+                            chars,
+                        },
+                        Err(_) if cancelled => WorkerEvent::Cancelled { request_id, target },
+                        Err(error) => WorkerEvent::Error {
+                            request_id,
+                            target,
+                            message: error.to_string(),
+                        },
+                    };
+                    if worker_event_tx.send(event).is_err() {
                         break;
                     }
                 }
@@ -213,15 +276,49 @@ fn configure_theme(ctx: &egui::Context) {
     ctx.set_style_of(egui::Theme::Dark, style);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RequestTarget {
+    Assistant,
+    Coding,
+}
+
 enum WorkerCommand {
-    Chat { id: u64, message: String },
-    SwapProvider { id: u64, config: ConnectionConfig },
+    Chat {
+        request_id: u64,
+        target: RequestTarget,
+        messages: Vec<Message>,
+        cancel: Arc<AtomicBool>,
+    },
+    SwapProvider {
+        id: u64,
+        config: ConnectionConfig,
+    },
 }
 
 enum WorkerEvent {
-    ChatResult {
-        id: u64,
-        result: Result<String, ChatError>,
+    Started {
+        request_id: u64,
+        target: RequestTarget,
+    },
+    Delta {
+        request_id: u64,
+        target: RequestTarget,
+        text: String,
+    },
+    Finished {
+        request_id: u64,
+        target: RequestTarget,
+        elapsed_ms: u64,
+        chars: usize,
+    },
+    Cancelled {
+        request_id: u64,
+        target: RequestTarget,
+    },
+    Error {
+        request_id: u64,
+        target: RequestTarget,
+        message: String,
     },
     ProviderSwapped {
         id: u64,
@@ -231,14 +328,60 @@ enum WorkerEvent {
         id: u64,
         result: Result<Vec<String>, ChatError>,
     },
+    CompatibilityResult {
+        id: u64,
+        report: CompatibilityReport,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Assistant,
     Coding,
+    Memory,
+    Skills,
     Connections,
 }
+
+#[derive(Clone, Copy)]
+enum SkillProbe {
+    Streaming,
+    Reasoning,
+    Local(&'static str),
+}
+
+const BUILT_IN_SKILLS: [(&str, &str, SkillProbe); 6] = [
+    (
+        "Streaming Chat",
+        "Live token deltas with cancellation and JSON fallback.",
+        SkillProbe::Streaming,
+    ),
+    (
+        "Thinking Toggle",
+        "Quick reasoning-tag control from the Assistant header.",
+        SkillProbe::Reasoning,
+    ),
+    (
+        "Reasoning Effort",
+        "Optional low/medium/high/xhigh/max request hints.",
+        SkillProbe::Reasoning,
+    ),
+    (
+        "Code Formatting",
+        "Fenced code cards with language tags and copy actions.",
+        SkillProbe::Local("Built-in fenced-code renderer is available."),
+    ),
+    (
+        "Obsidian Note Context",
+        "Bound vault notes as hidden system/context messages.",
+        SkillProbe::Local("Local vault scanner and bounded context loader are available."),
+    ),
+    (
+        "Coding Workspace",
+        "Separate coding history, file loading, and task prompts.",
+        SkillProbe::Local("Separate Coding workspace and prompt builder are available."),
+    ),
+];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MessageRole {
@@ -253,6 +396,134 @@ struct DisplayMessage {
     timestamp: String,
 }
 
+struct ActiveStream {
+    request_id: u64,
+    target: RequestTarget,
+    cancel: Arc<AtomicBool>,
+}
+
+struct BootSplash {
+    started: Instant,
+    complete: bool,
+}
+
+impl BootSplash {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            // Unit tests never need to wait through the visual launch animation.
+            complete: cfg!(test),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodingLanguage {
+    Rust,
+    Python,
+    JsTs,
+    HtmlCss,
+    Other,
+}
+
+impl CodingLanguage {
+    pub const ALL: [Self; 5] = [
+        Self::Rust,
+        Self::Python,
+        Self::JsTs,
+        Self::HtmlCss,
+        Self::Other,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rust => "Rust",
+            Self::Python => "Python",
+            Self::JsTs => "JS/TS",
+            Self::HtmlCss => "HTML/CSS",
+            Self::Other => "Other",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodingAction {
+    Explain,
+    FindBugs,
+    Refactor,
+    WriteTests,
+}
+
+impl CodingAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Explain => "Explain",
+            Self::FindBugs => "Find Bugs",
+            Self::Refactor => "Refactor",
+            Self::WriteTests => "Write Tests",
+        }
+    }
+
+    fn response_instruction(self) -> &'static str {
+        match self {
+            Self::Explain => "Explain the code and highlight important behavior.",
+            Self::FindBugs => "Find bugs, edge cases, and security issues concisely.",
+            Self::Refactor => "Refactor while preserving behavior; return code in a fenced block.",
+            Self::WriteTests => "Write useful tests and return them in a fenced code block.",
+        }
+    }
+}
+
+struct CodingWorkspace {
+    language: CodingLanguage,
+    path: String,
+    code: String,
+    instruction: String,
+    prompt: String,
+    error: Option<String>,
+    copied: Option<(usize, Instant)>,
+}
+
+impl Default for CodingWorkspace {
+    fn default() -> Self {
+        Self {
+            language: CodingLanguage::Rust,
+            path: String::new(),
+            code: String::new(),
+            instruction: String::new(),
+            prompt: String::new(),
+            error: None,
+            copied: None,
+        }
+    }
+}
+
+struct MemoryWorkspace {
+    vault_path: String,
+    notes: Vec<VaultNote>,
+    selected: Vec<PathBuf>,
+    search: String,
+    attach_path: String,
+    context: Option<NoteContext>,
+    error: Option<String>,
+    status: Option<String>,
+}
+
+impl Default for MemoryWorkspace {
+    fn default() -> Self {
+        Self {
+            vault_path: String::new(),
+            notes: Vec::new(),
+            selected: Vec::new(),
+            search: String::new(),
+            attach_path: String::new(),
+            context: None,
+            error: None,
+            status: None,
+        }
+    }
+}
+
 enum FeedbackState {
     Success(String),
     Error(String),
@@ -263,6 +534,14 @@ struct DesktopApp {
     event_tx: Sender<WorkerEvent>,
     event_rx: Receiver<WorkerEvent>,
     messages: Vec<DisplayMessage>,
+    message_metadata: Vec<Option<String>>,
+    coding_messages: Vec<DisplayMessage>,
+    coding_metadata: Vec<Option<String>>,
+    coding: CodingWorkspace,
+    memory: MemoryWorkspace,
+    boot: BootSplash,
+    active_stream: Option<ActiveStream>,
+    stream_text: String,
     input: String,
     input_error: Option<String>,
     tab: Tab,
@@ -275,12 +554,15 @@ struct DesktopApp {
     pending_chat: Option<u64>,
     pending_swap: Option<u64>,
     pending_test: Option<u64>,
+    pending_compatibility: Option<u64>,
+    compatibility_report: Option<CompatibilityReport>,
     scroll_to_bottom: bool,
     show_jump_to_bottom: bool,
     focus_composer: bool,
     connection_feedback: Option<FeedbackState>,
     discovered_models: Vec<String>,
     copied_message: Option<(usize, Instant)>,
+    copied_code: Option<(usize, Instant)>,
 }
 
 impl DesktopApp {
@@ -315,6 +597,14 @@ impl DesktopApp {
                 content: "Hello! J.A.R.V.I.S. is ready.".to_owned(),
                 timestamp: current_timestamp_utc(),
             }],
+            message_metadata: vec![None],
+            coding_messages: Vec::new(),
+            coding_metadata: Vec::new(),
+            coding: CodingWorkspace::default(),
+            memory: MemoryWorkspace::default(),
+            boot: BootSplash::new(),
+            active_stream: None,
+            stream_text: String::new(),
             input: String::new(),
             input_error: None,
             tab: Tab::Assistant,
@@ -327,12 +617,15 @@ impl DesktopApp {
             pending_chat: None,
             pending_swap: None,
             pending_test: None,
+            pending_compatibility: None,
+            compatibility_report: None,
             scroll_to_bottom: true,
             show_jump_to_bottom: false,
             focus_composer: true,
             connection_feedback: None,
             discovered_models: Vec::new(),
             copied_message: None,
+            copied_code: None,
         }
     }
 
@@ -342,35 +635,168 @@ impl DesktopApp {
         id
     }
 
+    fn push_target_message(
+        &mut self,
+        target: RequestTarget,
+        role: MessageRole,
+        content: String,
+        metadata: Option<String>,
+    ) {
+        let message = DisplayMessage {
+            role,
+            content,
+            timestamp: current_timestamp_utc(),
+        };
+        match target {
+            RequestTarget::Assistant => {
+                self.messages.push(message);
+                self.message_metadata.push(metadata);
+            }
+            RequestTarget::Coding => {
+                self.coding_messages.push(message);
+                self.coding_metadata.push(metadata);
+            }
+        }
+    }
+
+    fn stream_matches(&self, request_id: u64, target: RequestTarget) -> bool {
+        self.active_stream
+            .as_ref()
+            .map(|active| active.request_id == request_id && active.target == target)
+            .unwrap_or(false)
+    }
+
+    fn active_target(&self) -> Option<RequestTarget> {
+        self.active_stream.as_ref().map(|active| active.target)
+    }
+
+    fn finish_stream_event(&mut self, target: RequestTarget) {
+        self.active_stream = None;
+        if target == RequestTarget::Assistant {
+            self.pending_chat = None;
+        }
+    }
+
+    fn cancel_active_stream(&mut self) {
+        if let Some(active) = self.active_stream.take() {
+            active.cancel.store(true, Ordering::Relaxed);
+            if !self.stream_text.is_empty() {
+                let partial = std::mem::take(&mut self.stream_text);
+                self.push_target_message(
+                    active.target,
+                    MessageRole::Assistant,
+                    partial,
+                    Some("Cancelled".to_owned()),
+                );
+            }
+            if active.target == RequestTarget::Assistant {
+                self.pending_chat = None;
+            }
+        } else {
+            self.stream_text.clear();
+        }
+    }
+
+    fn invalidate_active_stream(&mut self) {
+        self.cancel_active_stream();
+        self.pending_chat = None;
+        self.next_request_id = self.next_request_id.wrapping_add(1);
+    }
+
     /// Apply completed worker and probe events without blocking the UI thread.
-    fn poll_events(&mut self) {
+    fn poll_events(&mut self, ctx: &egui::Context) {
         if let Some((_, at)) = self.copied_message {
             if at.elapsed() >= COPY_FEEDBACK_DURATION {
                 self.copied_message = None;
+            }
+        }
+        if let Some((_, at)) = self.copied_code {
+            if at.elapsed() >= COPY_FEEDBACK_DURATION {
+                self.copied_code = None;
             }
         }
 
         loop {
             match self.event_rx.try_recv() {
                 Ok(event) => match event {
-                    WorkerEvent::ChatResult { id, result } => {
-                        if self.pending_chat != Some(id) {
+                    WorkerEvent::Started { request_id, target } => {
+                        if !self.stream_matches(request_id, target) {
                             continue;
                         }
-                        self.pending_chat = None;
-                        let message = match result {
-                            Ok(content) => DisplayMessage {
-                                role: MessageRole::Assistant,
-                                content,
-                                timestamp: current_timestamp_utc(),
-                            },
-                            Err(error) => DisplayMessage {
-                                role: MessageRole::Error,
-                                content: error.to_string(),
-                                timestamp: current_timestamp_utc(),
-                            },
-                        };
-                        self.messages.push(message);
+                        self.stream_text.clear();
+                    }
+                    WorkerEvent::Delta {
+                        request_id,
+                        target,
+                        text,
+                    } => {
+                        if !self.stream_matches(request_id, target) {
+                            continue;
+                        }
+                        self.stream_text.push_str(&text);
+                        if target == RequestTarget::Assistant {
+                            self.scroll_to_bottom = true;
+                        }
+                        ctx.request_repaint();
+                    }
+                    WorkerEvent::Finished {
+                        request_id,
+                        target,
+                        elapsed_ms,
+                        chars,
+                    } => {
+                        if !self.stream_matches(request_id, target) {
+                            continue;
+                        }
+                        let content = std::mem::take(&mut self.stream_text);
+                        let metadata = Some(format!(
+                            "{:.1}s · {} chars",
+                            elapsed_ms as f64 / 1000.0,
+                            chars
+                        ));
+                        self.push_target_message(
+                            target,
+                            MessageRole::Assistant,
+                            content,
+                            metadata,
+                        );
+                        self.finish_stream_event(target);
+                        self.scroll_to_bottom = true;
+                    }
+                    WorkerEvent::Cancelled { request_id, target } => {
+                        if !self.stream_matches(request_id, target) {
+                            continue;
+                        }
+                        if !self.stream_text.is_empty() {
+                            let partial = std::mem::take(&mut self.stream_text);
+                            self.push_target_message(
+                                target,
+                                MessageRole::Assistant,
+                                partial,
+                                Some("Cancelled".to_owned()),
+                            );
+                        }
+                        self.finish_stream_event(target);
+                    }
+                    WorkerEvent::Error {
+                        request_id,
+                        target,
+                        message,
+                    } => {
+                        if !self.stream_matches(request_id, target) {
+                            continue;
+                        }
+                        if !self.stream_text.is_empty() {
+                            let partial = std::mem::take(&mut self.stream_text);
+                            self.push_target_message(
+                                target,
+                                MessageRole::Assistant,
+                                partial,
+                                None,
+                            );
+                        }
+                        self.push_target_message(target, MessageRole::Error, message, None);
+                        self.finish_stream_event(target);
                         self.scroll_to_bottom = true;
                     }
                     WorkerEvent::ProviderSwapped { id, config } => {
@@ -426,15 +852,36 @@ impl DesktopApp {
                             }
                         }
                     }
+                    WorkerEvent::CompatibilityResult { id, report } => {
+                        if self.pending_compatibility != Some(id) {
+                            continue;
+                        }
+                        self.pending_compatibility = None;
+                        self.compatibility_report = Some(report);
+                    }
                 },
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
-                    if self.pending_chat.take().is_some() {
-                        self.messages.push(DisplayMessage {
-                            role: MessageRole::Error,
-                            content: "Chat worker stopped unexpectedly.".to_owned(),
-                            timestamp: current_timestamp_utc(),
-                        });
+                    if let Some(active) = self.active_stream.take() {
+                        let target = active.target;
+                        self.stream_text.clear();
+                        self.push_target_message(
+                            target,
+                            MessageRole::Error,
+                            "Chat worker stopped unexpectedly.".to_owned(),
+                            None,
+                        );
+                        if target == RequestTarget::Assistant {
+                            self.pending_chat = None;
+                        }
+                        self.scroll_to_bottom = true;
+                    } else if self.pending_chat.take().is_some() {
+                        self.push_target_message(
+                            RequestTarget::Assistant,
+                            MessageRole::Error,
+                            "Chat worker stopped unexpectedly.".to_owned(),
+                            None,
+                        );
                         self.scroll_to_bottom = true;
                     }
                     if self.pending_swap.take().is_some() {
@@ -443,6 +890,7 @@ impl DesktopApp {
                         ));
                     }
                     self.pending_test = None;
+                    self.pending_compatibility = None;
                     break;
                 }
             }
@@ -450,7 +898,7 @@ impl DesktopApp {
     }
 
     fn send_message(&mut self) {
-        if self.pending_chat.is_some() || self.pending_swap.is_some() {
+        if self.active_stream.is_some() || self.pending_chat.is_some() || self.pending_swap.is_some() {
             return;
         }
         let message = self.input.trim().to_owned();
@@ -465,7 +913,7 @@ impl DesktopApp {
     }
 
     fn send_starter_prompt(&mut self, prompt: &str) {
-        if self.pending_chat.is_some() || self.pending_swap.is_some() {
+        if self.active_stream.is_some() || self.pending_chat.is_some() || self.pending_swap.is_some() {
             return;
         }
         self.input = prompt.to_owned();
@@ -474,36 +922,248 @@ impl DesktopApp {
     }
 
     fn submit_text(&mut self, message: String) {
-        self.messages.push(DisplayMessage {
-            role: MessageRole::User,
-            content: message.clone(),
-            timestamp: current_timestamp_utc(),
-        });
+        if self.active_stream.is_some()
+            || self.pending_chat.is_some()
+            || self.pending_swap.is_some()
+        {
+            return;
+        }
+        self.push_target_message(RequestTarget::Assistant, MessageRole::User, message, None);
         self.scroll_to_bottom = true;
         let id = self.alloc_id();
-        match self.command_tx.send(WorkerCommand::Chat { id, message }) {
-            Ok(()) => self.pending_chat = Some(id),
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.active_stream = Some(ActiveStream {
+            request_id: id,
+            target: RequestTarget::Assistant,
+            cancel: cancel.clone(),
+        });
+        self.pending_chat = Some(id);
+        self.stream_text.clear();
+        match self.command_tx.send(WorkerCommand::Chat {
+            request_id: id,
+            target: RequestTarget::Assistant,
+            messages: self.assistant_request_messages(),
+            cancel,
+        }) {
+            Ok(()) => {}
             Err(_) => {
-                self.messages.push(DisplayMessage {
-                    role: MessageRole::Error,
-                    content: "Chat worker is unavailable.".to_owned(),
-                    timestamp: current_timestamp_utc(),
-                });
+                self.active_stream = None;
+                self.pending_chat = None;
+                self.push_target_message(
+                    RequestTarget::Assistant,
+                    MessageRole::Error,
+                    "Chat worker is unavailable.".to_owned(),
+                    None,
+                );
                 self.scroll_to_bottom = true;
             }
         }
     }
 
+    fn assistant_request_messages(&self) -> Vec<Message> {
+        let mut messages = Vec::new();
+        messages.push(Message::system(DEFAULT_SYSTEM_PROMPT));
+        if let Some(context) = &self.memory.context {
+            messages.push(Message::system(memory::format_context(context)));
+        }
+        // submit_text has already pushed the current user turn onto self.messages.
+        messages.extend(history_request_messages(&self.messages));
+        messages
+    }
+
+    fn scan_memory_vault(&mut self) {
+        let path = self.memory.vault_path.trim().to_owned();
+        if path.is_empty() {
+            self.memory.error = Some("Enter an Obsidian vault folder path.".to_owned());
+            self.memory.status = None;
+            return;
+        }
+        match memory::scan_vault(&PathBuf::from(path)) {
+            Ok(notes) => {
+                let count = notes.len();
+                self.memory.notes = notes;
+                self.memory.selected.clear();
+                self.memory.error = None;
+                self.memory.status = Some(format!("Discovered {count} Markdown note(s)."));
+            }
+            Err(error) => {
+                self.memory.error = Some(error);
+                self.memory.status = None;
+            }
+        }
+    }
+
+    fn bind_selected_notes(&mut self) {
+        self.bind_note_paths(self.memory.selected.clone());
+    }
+
+    fn attach_memory_note(&mut self) {
+        let path = self.memory.attach_path.trim().to_owned();
+        if path.is_empty() {
+            self.memory.error = Some("Enter a specific .md file path.".to_owned());
+            self.memory.status = None;
+            return;
+        }
+        self.bind_note_paths(vec![PathBuf::from(path)]);
+    }
+
+    fn bind_note_paths(&mut self, paths: Vec<PathBuf>) {
+        // A failed switch must not silently leave stale notes bound to the chat.
+        self.memory.context = None;
+        match memory::load_context(&paths) {
+            Ok(context) => {
+                let notes = context.blocks.len();
+                let characters = context.total_characters();
+                let bytes = context.total_bytes;
+                self.memory.status = Some(format!(
+                    "Bound {notes} note(s): {characters} characters, {bytes} bytes."
+                ));
+                self.memory.error = None;
+                self.memory.context = Some(context);
+            }
+            Err(error) => {
+                self.memory.error = Some(error);
+                self.memory.status = None;
+            }
+        }
+    }
+
+    fn clear_bound_notes(&mut self) {
+        self.memory.context = None;
+        self.memory.error = None;
+        self.memory.status = Some("Bound note context cleared for this chat.".to_owned());
+    }
+
+    fn load_coding_file(&mut self) {
+        const MAX_CODE_FILE_BYTES: u64 = 256 * 1024;
+        let path = self.coding.path.trim().to_owned();
+        if path.is_empty() {
+            self.coding.error = Some("Enter a file path to load.".to_owned());
+            return;
+        }
+        let metadata = match std::fs::metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                self.coding.error = Some(format!("Could not load '{}': {}", path, error));
+                return;
+            }
+        };
+        if metadata.len() > MAX_CODE_FILE_BYTES {
+            self.coding.error = Some(format!(
+                "'{}' is larger than the 256 KB limit.",
+                path
+            ));
+            return;
+        }
+        match std::fs::read_to_string(&path) {
+            Ok(content) if content.as_bytes().contains(&0) => {
+                self.coding.error = Some(format!("'{}' appears to be binary.", path));
+            }
+            Ok(content) => {
+                self.coding.code = content;
+                self.coding.prompt.clear();
+                self.coding.error = None;
+            }
+            Err(error) => {
+                self.coding.error = Some(format!(
+                    "Could not read '{}' as text (binary or invalid UTF-8): {}",
+                    path, error
+                ));
+            }
+        }
+    }
+
+    fn prepare_coding_action(&mut self, action: CodingAction) {
+        self.coding.prompt = build_coding_prompt(
+            self.coding.language,
+            &self.coding.instruction,
+            &self.coding.code,
+            action,
+        );
+        self.coding.error = None;
+    }
+
+    fn submit_coding(&mut self) {
+        if self.active_stream.is_some() || self.pending_swap.is_some() {
+            return;
+        }
+        let prompt = if self.coding.prompt.trim().is_empty() {
+            build_coding_prompt(
+                self.coding.language,
+                &self.coding.instruction,
+                &self.coding.code,
+                CodingAction::Explain,
+            )
+        } else {
+            self.coding.prompt.clone()
+        };
+        self.push_target_message(
+            RequestTarget::Coding,
+            MessageRole::User,
+            prompt.clone(),
+            None,
+        );
+        let id = self.alloc_id();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.active_stream = Some(ActiveStream {
+            request_id: id,
+            target: RequestTarget::Coding,
+            cancel: cancel.clone(),
+        });
+        self.stream_text.clear();
+        match self.command_tx.send(WorkerCommand::Chat {
+            request_id: id,
+            target: RequestTarget::Coding,
+            messages: vec![Message::user(prompt)],
+            cancel,
+        }) {
+            Ok(()) => {}
+            Err(_) => {
+                self.active_stream = None;
+                self.push_target_message(
+                    RequestTarget::Coding,
+                    MessageRole::Error,
+                    "Chat worker is unavailable.".to_owned(),
+                    None,
+                );
+            }
+        }
+    }
+
+    fn clear_coding(&mut self) {
+        self.invalidate_active_stream();
+        self.coding_messages.clear();
+        self.coding_metadata.clear();
+        self.coding.prompt.clear();
+        self.coding.error = None;
+        self.coding.copied = None;
+        self.stream_text.clear();
+    }
+
     fn clear_chat(&mut self) {
+        self.invalidate_active_stream();
+        self.memory.context = None;
         self.messages.clear();
+        self.message_metadata.clear();
         self.input.clear();
         self.input_error = None;
         self.copied_message = None;
-        // The worker cannot be cancelled mid-request; stale replies are ignored by ID.
-        self.pending_chat = None;
+        self.copied_code = None;
         self.scroll_to_bottom = true;
         self.show_jump_to_bottom = false;
         self.focus_composer = true;
+    }
+
+    fn toggle_thinking(&mut self) {
+        if self.pending_swap.is_some() {
+            return;
+        }
+        // Start from the active connection so unsaved form edits are not
+        // accidentally applied by the quick Assistant-header control.
+        let mut config = self.active_config.clone();
+        config.thinking = !config.thinking;
+        self.draft_config = config;
+        self.apply_connection();
     }
 
     fn apply_connection(&mut self) {
@@ -517,10 +1177,13 @@ impl DesktopApp {
             model: self.draft_config.model.trim().to_owned(),
             api_key: self.draft_config.api_key.trim().to_owned(),
             thinking: self.draft_config.thinking,
+            reasoning_effort: self.draft_config.reasoning_effort,
         };
         self.draft_config = config.clone();
-        // Cancel any stale pending chat response from the previous provider.
-        self.pending_chat = None;
+        // Cancel stale provider traffic before queuing the replacement.
+        self.invalidate_active_stream();
+        self.pending_compatibility = None;
+        self.compatibility_report = None;
         let id = self.alloc_id();
         match self
             .command_tx
@@ -569,6 +1232,22 @@ impl DesktopApp {
         });
     }
 
+    fn check_compatibility(&mut self) {
+        if self.pending_compatibility.is_some() || self.pending_swap.is_some() {
+            return;
+        }
+        let id = self.alloc_id();
+        self.pending_compatibility = Some(id);
+        self.compatibility_report = None;
+        let config = self.active_config.clone();
+        let event_tx = self.event_tx.clone();
+        // Probes can perform several network requests; keep them off the UI thread.
+        thread::spawn(move || {
+            let report = OpenAiCompatProvider::check_compatibility(&config);
+            let _ = event_tx.send(WorkerEvent::CompatibilityResult { id, report });
+        });
+    }
+
     fn select_preset(&mut self, preset: ProviderPreset) {
         if self.draft_config.preset == preset {
             return;
@@ -587,6 +1266,93 @@ impl DesktopApp {
         }
         self.connection_feedback = None;
         self.discovered_models.clear();
+    }
+
+    fn show_boot_splash(&mut self, ui: &mut egui::Ui) {
+        let progress = boot_progress(self.boot.started.elapsed());
+        if progress >= 1.0 {
+            self.boot.complete = true;
+            return;
+        }
+
+        let key_skip = ui.input_mut(|input| {
+            input.consume_key(Modifiers::NONE, Key::Escape)
+                || input.consume_key(Modifiers::NONE, Key::Enter)
+                || input.consume_key(Modifiers::NONE, Key::Space)
+        });
+        let pointer_skip = ui.input(|input| input.pointer.primary_clicked());
+        let background = ui.max_rect();
+        ui.painter().rect_filled(
+            background,
+            CornerRadius::same(0),
+            BG_OBSIDIAN,
+        );
+
+        let mut skip_clicked = false;
+        ui.vertical_centered(|ui| {
+            let top_pad = (ui.available_height() - 300.0).max(24.0) * 0.35;
+            ui.add_space(top_pad);
+            let (emblem_rect, _) =
+                ui.allocate_exact_size(Vec2::splat(100.0), Sense::hover());
+            let pulse = 0.65 + 0.35 * (progress * TAU * 4.0).sin();
+            paint_core_emblem_animated(
+                ui.painter(),
+                emblem_rect.center(),
+                38.0,
+                true,
+                progress * TAU * 2.0,
+                pulse,
+            );
+            ui.add_space(18.0);
+            ui.label(
+                RichText::new("J.A.R.V.I.S.")
+                    .size(25.0)
+                    .strong()
+                    .color(TEXT_PRIMARY),
+            );
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(boot_status(progress))
+                    .size(13.0)
+                    .color(TEXT_SECONDARY),
+            );
+            ui.add_space(20.0);
+            let (bar_rect, _) =
+                ui.allocate_exact_size(Vec2::new(280.0, 6.0), Sense::hover());
+            ui.painter().rect_filled(
+                bar_rect,
+                CornerRadius::same(3),
+                BG_SURFACE_ELEVATED,
+            );
+            if progress > 0.0 {
+                let fill_width = (bar_rect.width() * progress).max(2.0).min(bar_rect.width());
+                let fill = Rect::from_min_size(
+                    bar_rect.min,
+                    Vec2::new(fill_width, bar_rect.height()),
+                );
+                ui.painter().rect_filled(
+                    fill,
+                    CornerRadius::same(3),
+                    ACCENT_CYAN,
+                );
+            }
+            ui.add_space(18.0);
+            let skip_button = egui::Button::new(
+                RichText::new("Skip").size(11.5).color(TEXT_SECONDARY),
+            )
+            .fill(BG_SURFACE)
+            .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
+            .corner_radius(CornerRadius::same(8))
+            .min_size(Vec2::new(64.0, 26.0));
+            if ui.add(skip_button).clicked() {
+                skip_clicked = true;
+            }
+        });
+
+        ui.ctx().request_repaint();
+        if key_skip || pointer_skip || skip_clicked {
+            self.boot.complete = true;
+        }
     }
 
     fn show_sidebar(&mut self, ui: &mut egui::Ui) {
@@ -623,7 +1389,11 @@ impl DesktopApp {
 
         self.nav_item(ui, Tab::Assistant, "Assistant", None);
         ui.add_space(2.0);
-        self.nav_item(ui, Tab::Coding, "Coding", Some("Soon"));
+        self.nav_item(ui, Tab::Coding, "Coding", None);
+        ui.add_space(2.0);
+        self.nav_item(ui, Tab::Memory, "Memory", None);
+        ui.add_space(2.0);
+        self.nav_item(ui, Tab::Skills, "Skills", None);
         ui.add_space(2.0);
         self.nav_item(ui, Tab::Connections, "Connections", None);
 
@@ -778,7 +1548,9 @@ impl DesktopApp {
     fn show_topbar(&mut self, ui: &mut egui::Ui) {
         let (title, subtitle) = match self.tab {
             Tab::Assistant => ("Assistant", self.status_detail.clone()),
-            Tab::Coding => ("Coding", "Reserved for coding workflows".to_owned()),
+            Tab::Coding => ("Coding", "Language-aware coding workspace".to_owned()),
+            Tab::Memory => ("Memory", "Obsidian vault note context".to_owned()),
+            Tab::Skills => ("Skills", "Model compatibility checker".to_owned()),
             Tab::Connections => (
                 "Connections",
                 "Configure any OpenAI-compatible HTTP endpoint".to_owned(),
@@ -798,6 +1570,35 @@ impl DesktopApp {
             });
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if self.tab == Tab::Assistant {
+                    ui.add_space(6.0);
+                    let thinking_label = if self.active_config.thinking {
+                        "Thinking: On"
+                    } else {
+                        "Thinking: Off"
+                    };
+                    let thinking_button = egui::Button::new(
+                        RichText::new(thinking_label).size(11.5).color(if self.active_config.thinking {
+                            ACCENT_TEXT
+                        } else {
+                            TEXT_SECONDARY
+                        }),
+                    )
+                    .fill(if self.active_config.thinking {
+                        ACCENT_BG_SOFT
+                    } else {
+                        BG_SURFACE
+                    })
+                    .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
+                    .corner_radius(CornerRadius::same(14))
+                    .min_size(Vec2::new(104.0, 27.0));
+                    if ui
+                        .add_enabled(self.pending_swap.is_none(), thinking_button)
+                        .clicked()
+                    {
+                        self.toggle_thinking();
+                    }
+                }
                 if self.show_status_pill(ui) {
                     self.tab = Tab::Connections;
                 }
@@ -865,7 +1666,7 @@ impl DesktopApp {
 
     fn show_assistant(&mut self, ui: &mut egui::Ui) {
         let is_empty_state = !has_user_turn(&self.messages) && self.pending_chat.is_none();
-        let is_busy = self.pending_chat.is_some() || self.pending_swap.is_some();
+        let is_busy = self.active_stream.is_some() || self.pending_chat.is_some() || self.pending_swap.is_some();
         let footer_reserve = if self.input_error.is_some() {
             126.0
         } else {
@@ -877,8 +1678,10 @@ impl DesktopApp {
 
         let mut clicked_starter: Option<&'static str> = None;
         let mut copy_clicked: Option<(usize, String)> = None;
+        let mut copy_code_clicked: Option<(usize, String)> = None;
         let mut retry_prompt: Option<String> = None;
         let mut edit_prompt: Option<String> = None;
+        let copied_code_id = self.copied_code.map(|(id, _)| id);
 
         let scroll_output = egui::ScrollArea::vertical()
             .id_salt("desktop_message_history")
@@ -895,13 +1698,14 @@ impl DesktopApp {
                     ui.add_space(side_pad);
                     ui.vertical(|ui| {
                         ui.set_width(column_width);
+                        ui.add_space(12.0);
                         if is_empty_state {
                             let top_pad = ((scroll_height - 290.0) * 0.28).max(16.0);
                             ui.add_space(top_pad);
                             clicked_starter = self.show_empty_state(ui, column_width);
                         } else {
                             ui.add_space(18.0);
-                            let max_bubble_width = (column_width * 0.78).clamp(240.0, 640.0);
+                            let max_bubble_width = (column_width * 0.72).clamp(220.0, 600.0);
                             for (index, message) in self.messages.iter().enumerate() {
                                 let is_copied = self
                                     .copied_message
@@ -914,17 +1718,26 @@ impl DesktopApp {
                                 } else {
                                     None
                                 };
-                                match show_message_bubble(
+                                match show_message_bubble_rich(
                                     ui,
                                     message,
                                     max_bubble_width,
                                     is_copied,
                                     can_edit,
                                     retry_candidate.is_some(),
+                                    index + 1,
+                                    copied_code_id,
+                                    false,
                                 ) {
                                     BubbleAction::None => {}
                                     BubbleAction::Copy => {
                                         copy_clicked = Some((index, message.content.clone()));
+                                    }
+                                    BubbleAction::CopyCode { scope, block, code } => {
+                                        let copy_id = scope
+                                            .saturating_mul(1000)
+                                            .saturating_add(block);
+                                        copy_code_clicked = Some((copy_id, code));
                                     }
                                     BubbleAction::Retry => {
                                         retry_prompt = retry_candidate;
@@ -933,10 +1746,55 @@ impl DesktopApp {
                                         edit_prompt = Some(message.content.clone());
                                     }
                                 }
+                                if let Some(metadata) = self
+                                    .message_metadata
+                                    .get(index)
+                                    .and_then(|metadata| metadata.as_deref())
+                                {
+                                    ui.label(RichText::new(metadata).size(10.5).color(TEXT_DIM));
+                                }
                                 ui.add_space(14.0);
                             }
 
-                            if self.pending_chat.is_some() {
+                            if self.active_target() == Some(RequestTarget::Assistant)
+                                && self.stream_text.trim().is_empty()
+                            {
+                                show_thinking_bubble(ui);
+                                ui.add_space(14.0);
+                            } else if self.active_target() == Some(RequestTarget::Assistant) {
+                                let streaming_message = DisplayMessage {
+                                    role: MessageRole::Assistant,
+                                    content: self.stream_text.clone(),
+                                    timestamp: current_timestamp_utc(),
+                                };
+                                match show_message_bubble_rich(
+                                    ui,
+                                    &streaming_message,
+                                    max_bubble_width,
+                                    false,
+                                    false,
+                                    false,
+                                    usize::MAX,
+                                    copied_code_id,
+                                    true,
+                                ) {
+                                    BubbleAction::None => {}
+                                    BubbleAction::Copy => {
+                                        copy_clicked = Some((
+                                            usize::MAX,
+                                            streaming_message.content.clone(),
+                                        ));
+                                    }
+                                    BubbleAction::CopyCode { scope, block, code } => {
+                                        let copy_id = scope
+                                            .saturating_mul(1000)
+                                            .saturating_add(block);
+                                        copy_code_clicked = Some((copy_id, code));
+                                    }
+                                    BubbleAction::Retry | BubbleAction::Edit => {}
+                                }
+                                ui.add_space(14.0);
+                            } else if self.pending_chat.is_some() {
                                 show_thinking_bubble(ui);
                                 ui.add_space(14.0);
                             }
@@ -984,12 +1842,18 @@ impl DesktopApp {
             ui.ctx().copy_text(text);
             self.copied_message = Some((idx, Instant::now()));
         }
+        if let Some((id, text)) = copy_code_clicked {
+            ui.ctx().copy_text(text);
+            self.copied_code = Some((id, Instant::now()));
+        }
         if let Some(prompt) = edit_prompt {
+            self.invalidate_active_stream();
             self.input = prompt;
             self.input_error = None;
             self.focus_composer = true;
         }
         if let Some(prompt) = retry_prompt {
+            self.invalidate_active_stream();
             self.input_error = None;
             self.submit_text(prompt);
         }
@@ -1051,7 +1915,7 @@ impl DesktopApp {
         let total_width = ui.available_width();
         let column_width = total_width.min(CHAT_COLUMN_MAX_WIDTH);
         let side_pad = ((total_width - column_width) * 0.5).max(0.0);
-        let is_busy = self.pending_chat.is_some() || self.pending_swap.is_some();
+        let is_busy = self.active_stream.is_some() || self.pending_chat.is_some() || self.pending_swap.is_some();
         let composer_id = Id::unique("jarvis_composer_input");
         let had_focus = ui.memory(|m| m.has_focus(composer_id));
 
@@ -1098,7 +1962,7 @@ impl DesktopApp {
                         .corner_radius(CornerRadius::same(14))
                         .inner_margin(Margin::symmetric(12, 9))
                         .show(ui, |ui| {
-                            let mut send_clicked = false;
+                            let mut send_action = SendButtonAction::None;
                             ui.with_layout(Layout::left_to_right(Align::Max), |ui| {
                                 ui.spacing_mut().item_spacing.x = 10.0;
                                 let edit = egui::TextEdit::multiline(&mut self.input)
@@ -1120,9 +1984,9 @@ impl DesktopApp {
                                     self.input_error = None;
                                 }
 
-                                send_clicked = show_send_button(ui, is_busy, send_width);
+                                send_action = show_send_button(ui, is_busy, send_width);
                             });
-                            send_clicked
+                            send_action
                         });
 
                     if had_focus {
@@ -1154,51 +2018,621 @@ impl DesktopApp {
                         }
                     });
 
-                    if (frame_response.inner || send_from_enter) && !is_busy {
-                        self.send_message();
+                    let send_requested = matches!(frame_response.inner, SendButtonAction::Send)
+                        || send_from_enter;
+                    match frame_response.inner {
+                        SendButtonAction::Stop => self.cancel_active_stream(),
+                        _ if send_requested && !is_busy => self.send_message(),
+                        _ => {}
                     }
                 },
             );
         });
     }
 
-    fn show_coding(&self, ui: &mut egui::Ui) {
-        ui.add_space(48.0);
-        ui.vertical_centered(|ui| {
-            Frame::new()
-                .fill(BG_SURFACE)
-                .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
-                .corner_radius(CornerRadius::same(16))
-                .inner_margin(Margin::symmetric(44, 38))
-                .show(ui, |ui| {
-                    ui.set_max_width(480.0);
-                    ui.vertical_centered(|ui| {
-                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
-                        paint_core_emblem(ui.painter(), rect.center(), 18.0, false);
-                        ui.add_space(12.0);
-                        ui.label(
-                            RichText::new("CODING WORKSPACE")
-                                .size(10.5)
-                                .strong()
-                                .color(ACCENT_CYAN),
+    fn show_coding(&mut self, ui: &mut egui::Ui) {
+        let is_busy = self.active_stream.is_some() || self.pending_swap.is_some();
+        let coding_active = self.active_target() == Some(RequestTarget::Coding);
+        let total_width = ui.available_width();
+        let column_width = total_width.min(CHAT_COLUMN_MAX_WIDTH);
+        let side_pad = ((total_width - column_width) * 0.5).max(0.0);
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.add_space(side_pad);
+            ui.allocate_ui_with_layout(
+                Vec2::new(column_width, ui.available_height()),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new("Coding workspace")
+                            .size(17.0)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.label(
+                        RichText::new("Language-aware code context and streaming answers")
+                            .size(11.5)
+                            .color(TEXT_DIM),
+                    );
+                    ui.add_space(12.0);
+
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Language").size(11.5).color(TEXT_SECONDARY));
+                        let mut selected = self.coding.language;
+                        egui::ComboBox::from_id_salt("coding_language_selector")
+                            .selected_text(selected.label())
+                            .show_ui(ui, |ui| {
+                                for language in CodingLanguage::ALL {
+                                    ui.selectable_value(&mut selected, language, language.label());
+                                }
+                            });
+                        if selected != self.coding.language {
+                            self.coding.language = selected;
+                            self.coding.prompt.clear();
+                        }
+                    });
+                    ui.add_space(10.0);
+
+                    ui.label(RichText::new("Load a local file (256 KB max)").size(11.5).color(TEXT_SECONDARY));
+                    ui.add_space(4.0);
+                    let mut load_clicked = false;
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.coding.path)
+                                .desired_width((column_width - 100.0).max(180.0))
+                                .hint_text("C:/path/to/file.rs"),
                         );
+                        if ui.button("Load").clicked() {
+                            load_clicked = true;
+                        }
+                    });
+                    if load_clicked {
+                        self.load_coding_file();
+                    }
+                    if let Some(error) = &self.coding.error {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(error).size(11.0).color(ERROR_TEXT));
+                    }
+                    ui.add_space(10.0);
+
+                    Frame::new()
+                        .fill(BG_INPUT_WELL)
+                        .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut self.coding.code)
+                                    .font(FontId::monospace(12.5))
+                                    .desired_rows(10)
+                                    .desired_width((column_width - 48.0).max(240.0))
+                                    .hint_text("Paste code or load a file above..."),
+                            );
+                        });
+                    ui.add_space(10.0);
+
+                    ui.label(RichText::new("Task instruction (optional)").size(11.5).color(TEXT_SECONDARY));
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.coding.instruction)
+                            .desired_rows(2)
+                            .desired_width((column_width - 48.0).max(240.0))
+                            .hint_text("Add constraints, goals, or context..."),
+                    );
+                    ui.add_space(8.0);
+                    let mut prepare_action = None;
+                    ui.horizontal_wrapped(|ui| {
+                        for action in [
+                            CodingAction::Explain,
+                            CodingAction::FindBugs,
+                            CodingAction::Refactor,
+                            CodingAction::WriteTests,
+                        ] {
+                            if ui.button(action.label()).clicked() {
+                                prepare_action = Some(action);
+                            }
+                        }
+                    });
+                    if let Some(action) = prepare_action {
+                        self.prepare_coding_action(action);
+                    }
+                    if !self.coding.prompt.is_empty() {
                         ui.add_space(8.0);
-                        ui.label(
-                            RichText::new("Coming next")
-                                .size(24.0)
-                                .strong()
-                                .color(TEXT_PRIMARY),
-                        );
-                        ui.add_space(6.0);
-                        ui.label(
-                            RichText::new(
-                                "This workspace is reserved for a future coding assistant.",
+                        ui.label(RichText::new("Prepared prompt").size(11.0).color(TEXT_DIM));
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&self.coding.prompt).size(11.5).color(TEXT_SECONDARY),
                             )
-                            .size(13.0)
+                            .wrap()
+                            .selectable(true),
+                        );
+                    }
+                    ui.add_space(10.0);
+
+                    let mut run_clicked = false;
+                    let mut stop_clicked = false;
+                    let mut copy_clicked = false;
+                    let mut clear_clicked = false;
+                    ui.horizontal(|ui| {
+                        if coding_active {
+                            if ui.button("Stop").clicked() {
+                                stop_clicked = true;
+                            }
+                        } else if ui
+                            .add_enabled(!is_busy, egui::Button::new("Run"))
+                            .clicked()
+                        {
+                            run_clicked = true;
+                        }
+                        if ui.button("Copy").clicked() {
+                            copy_clicked = true;
+                        }
+                        if ui.button("Clear").clicked() {
+                            clear_clicked = true;
+                        }
+                    });
+
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.label(RichText::new("Output").size(13.0).strong().color(TEXT_PRIMARY));
+                    ui.add_space(6.0);
+                    let latest_user_idx = latest_user_message_index(&self.coding_messages);
+                    let latest_reply_idx = latest_assistant_or_error_index(&self.coding_messages);
+                    let max_bubble_width = (column_width * 0.88).clamp(240.0, 700.0);
+                    let mut copy_message = None;
+                    let mut copy_code_clicked = None;
+                    let mut retry_prompt = None;
+                    let mut edit_prompt = None;
+                    let copied_code_id = self.copied_code.map(|(id, _)| id);
+                    for (index, message) in self.coding_messages.iter().enumerate() {
+                        let is_copied = self
+                            .coding
+                            .copied
+                            .map(|(copied_idx, _)| copied_idx == index)
+                            .unwrap_or(false);
+                        let can_edit = !is_busy && latest_user_idx == Some(index);
+                        let retry_candidate = if !is_busy && latest_reply_idx == Some(index) {
+                            previous_user_prompt(&self.coding_messages, index)
+                        } else {
+                            None
+                        };
+                        match show_message_bubble_rich(
+                            ui,
+                            message,
+                            max_bubble_width,
+                            is_copied,
+                            can_edit,
+                            retry_candidate.is_some(),
+                            1_000_000 + index + 1,
+                            copied_code_id,
+                            false,
+                        ) {
+                            BubbleAction::None => {}
+                            BubbleAction::Copy => {
+                                copy_message = Some((index, message.content.clone()));
+                            }
+                            BubbleAction::CopyCode { scope, block, code } => {
+                                let copy_id = scope
+                                    .saturating_mul(1000)
+                                    .saturating_add(block);
+                                copy_code_clicked = Some((copy_id, code));
+                            }
+                            BubbleAction::Retry => {
+                                retry_prompt = retry_candidate;
+                            }
+                            BubbleAction::Edit => {
+                                edit_prompt = Some(message.content.clone());
+                            }
+                        }
+                        if let Some(metadata) = self
+                            .coding_metadata
+                            .get(index)
+                            .and_then(|metadata| metadata.as_deref())
+                        {
+                            ui.label(RichText::new(metadata).size(10.5).color(TEXT_DIM));
+                        }
+                        ui.add_space(10.0);
+                    }
+                    if coding_active && self.stream_text.trim().is_empty() {
+                        show_thinking_bubble(ui);
+                    } else if coding_active {
+                        let streaming_message = DisplayMessage {
+                            role: MessageRole::Assistant,
+                            content: self.stream_text.clone(),
+                            timestamp: current_timestamp_utc(),
+                        };
+                        match show_message_bubble_rich(
+                            ui,
+                            &streaming_message,
+                            max_bubble_width,
+                            false,
+                            false,
+                            false,
+                            usize::MAX - 1,
+                            copied_code_id,
+                            true,
+                        ) {
+                            BubbleAction::None => {}
+                            BubbleAction::Copy => {
+                                copy_message = Some((usize::MAX, streaming_message.content));
+                            }
+                            BubbleAction::CopyCode { scope, block, code } => {
+                                let copy_id = scope
+                                    .saturating_mul(1000)
+                                    .saturating_add(block);
+                                copy_code_clicked = Some((copy_id, code));
+                            }
+                            BubbleAction::Retry | BubbleAction::Edit => {}
+                        }
+                    } else if self.coding_messages.is_empty() {
+                        ui.label(
+                            RichText::new("Load or paste code, choose a task, then Run.")
+                                .size(12.0)
+                                .color(TEXT_DIM),
+                        );
+                    }
+
+                    if let Some((index, text)) = copy_message {
+                        ui.ctx().copy_text(text);
+                        self.coding.copied = Some((index, Instant::now()));
+                    }
+                    if let Some((id, text)) = copy_code_clicked {
+                        ui.ctx().copy_text(text);
+                        self.copied_code = Some((id, Instant::now()));
+                    }
+                    if copy_clicked {
+                        let text = if !self.stream_text.is_empty() {
+                            self.stream_text.clone()
+                        } else {
+                            self.coding_messages
+                                .iter()
+                                .rev()
+                                .find(|message| message.role == MessageRole::Assistant)
+                                .map(|message| message.content.clone())
+                                .unwrap_or_default()
+                        };
+                        ui.ctx().copy_text(text);
+                        self.coding.copied = Some((usize::MAX, Instant::now()));
+                    }
+                    if let Some(prompt) = retry_prompt {
+                        self.invalidate_active_stream();
+                        self.coding.prompt = prompt;
+                    }
+                    if let Some(prompt) = edit_prompt {
+                        self.invalidate_active_stream();
+                        self.coding.instruction = prompt;
+                    }
+                    if stop_clicked {
+                        self.cancel_active_stream();
+                    }
+                    if run_clicked {
+                        self.submit_coding();
+                    }
+                    if clear_clicked {
+                        self.clear_coding();
+                    }
+                },
+            );
+        });
+    }
+
+    fn show_memory(&mut self, ui: &mut egui::Ui) {
+        let total_width = ui.available_width();
+        let column_width = total_width.min(CHAT_COLUMN_MAX_WIDTH);
+        let side_pad = ((total_width - column_width) * 0.5).max(0.0);
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.add_space(side_pad);
+            ui.allocate_ui_with_layout(
+                Vec2::new(column_width, ui.available_height()),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new("Memory / Obsidian Vault")
+                            .size(17.0)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "Bind reference notes to the current Assistant chat without showing them as bubbles.",
+                        )
+                        .size(11.5)
+                        .color(TEXT_DIM),
+                    );
+                    ui.add_space(12.0);
+                    ui.label(
+                        RichText::new("Obsidian Vault folder path")
+                            .size(11.5)
                             .color(TEXT_SECONDARY),
+                    );
+                    ui.add_space(4.0);
+                    let mut scan_clicked = false;
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.memory.vault_path)
+                                .desired_width((column_width - 120.0).max(220.0))
+                                .hint_text("C:/Users/.../Documents/Obsidian/Vault"),
+                        );
+                        if ui.button("Scan vault").clicked() {
+                            scan_clicked = true;
+                        }
+                    });
+                    if scan_clicked {
+                        self.scan_memory_vault();
+                    }
+                    ui.label(
+                        RichText::new("Recursive .md scan · skips .obsidian/ and .trash/ · 32 KB/note, 64 KB total")
+                            .size(10.5)
+                            .color(TEXT_DIM),
+                    );
+                    if let Some(error) = &self.memory.error {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(error).size(11.0).color(ERROR_TEXT));
+                    }
+                    if let Some(status) = &self.memory.status {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(status).size(11.0).color(ACCENT_TEXT));
+                    }
+
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Search notes").size(11.5).color(TEXT_SECONDARY));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.memory.search)
+                                .desired_width(220.0)
+                                .hint_text("Filter by note name or path"),
+                        );
+                        ui.label(
+                            RichText::new(format!("{} note(s)", self.memory.notes.len()))
+                                .size(11.0)
+                                .color(TEXT_DIM),
                         );
                     });
-                });
+                    ui.add_space(4.0);
+                    let query = self.memory.search.to_lowercase();
+                    let mut toggled_note = None;
+                    egui::ScrollArea::vertical()
+                        .id_salt("memory_note_list")
+                        .max_height(220.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            let mut visible = 0usize;
+                            for note in self.memory.notes.iter().filter(|note| {
+                                query.is_empty()
+                                    || note.relative_path.to_lowercase().contains(&query)
+                            }) {
+                                visible += 1;
+                                let mut selected = self.memory.selected.contains(&note.path);
+                                let label = format!(
+                                    "{}  ·  {:.1} KB",
+                                    note.relative_path,
+                                    note.size_bytes as f64 / 1024.0
+                                );
+                                if ui.checkbox(&mut selected, label).changed() {
+                                    toggled_note = Some(note.path.clone());
+                                }
+                            }
+                            if visible == 0 {
+                                ui.label(
+                                    RichText::new("No notes found. Scan a vault or change the filter.")
+                                        .size(11.5)
+                                        .color(TEXT_DIM),
+                                );
+                            }
+                        });
+                    if let Some(path) = toggled_note {
+                        if let Some(index) = self
+                            .memory
+                            .selected
+                            .iter()
+                            .position(|selected| selected == &path)
+                        {
+                            self.memory.selected.remove(index);
+                        } else {
+                            self.memory.selected.push(path);
+                        }
+                    }
+
+                    ui.add_space(8.0);
+                    let mut bind_clicked = false;
+                    let mut clear_clicked = false;
+                    ui.horizontal(|ui| {
+                        if ui.button("Bind selected notes").clicked() {
+                            bind_clicked = true;
+                        }
+                        if ui.button("Clear bound context").clicked() {
+                            clear_clicked = true;
+                        }
+                    });
+                    if bind_clicked {
+                        self.bind_selected_notes();
+                    }
+                    if clear_clicked {
+                        self.clear_bound_notes();
+                    }
+
+                    ui.add_space(12.0);
+                    ui.label(
+                        RichText::new("Or attach a specific .md file")
+                            .size(11.5)
+                            .color(TEXT_SECONDARY),
+                    );
+                    ui.add_space(4.0);
+                    let mut attach_clicked = false;
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.memory.attach_path)
+                                .desired_width((column_width - 90.0).max(220.0))
+                                .hint_text("C:/path/to/note.md"),
+                        );
+                        if ui.button("Attach").clicked() {
+                            attach_clicked = true;
+                        }
+                    });
+                    if attach_clicked {
+                        self.attach_memory_note();
+                    }
+
+                    if let Some(context) = &self.memory.context {
+                        ui.add_space(12.0);
+                        ui.separator();
+                        ui.label(
+                            RichText::new(format!(
+                                "Bound context: {} note(s) · {} chars · {} bytes",
+                                context.blocks.len(),
+                                context.total_characters(),
+                                context.total_bytes
+                            ))
+                            .size(11.5)
+                            .color(ACCENT_TEXT),
+                        );
+                        for block in &context.blocks {
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} · {} chars",
+                                    block.name, block.characters
+                                ))
+                                .size(11.0)
+                                .strong()
+                                .color(TEXT_SECONDARY),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(block.preview(140))
+                                        .size(11.0)
+                                        .color(TEXT_DIM),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    }
+                },
+            );
+        });
+    }
+
+    fn show_skills(&mut self, ui: &mut egui::Ui) {
+        let total_width = ui.available_width();
+        let column_width = total_width.min(CHAT_COLUMN_MAX_WIDTH);
+        let side_pad = ((total_width - column_width) * 0.5).max(0.0);
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.add_space(side_pad);
+            ui.allocate_ui_with_layout(
+                Vec2::new(column_width, ui.available_height()),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new("Skills & Compatibility")
+                            .size(17.0)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "Built-in J.A.R.V.I.S. capabilities and lightweight active-provider probes.",
+                        )
+                        .size(11.5)
+                        .color(TEXT_DIM),
+                    );
+                    ui.add_space(12.0);
+                    let checking = self.pending_compatibility.is_some();
+                    let provider_busy = self.pending_swap.is_some();
+                    let mut check_clicked = false;
+                    ui.horizontal(|ui| {
+                        let button = egui::Button::new(if checking {
+                            "Checking..."
+                        } else {
+                            "Check Compatibility"
+                        });
+                        if ui.add_enabled(!checking && !provider_busy, button).clicked() {
+                            check_clicked = true;
+                        }
+                        if checking {
+                            ui.add(egui::Spinner::new().size(15.0).color(ACCENT_CYAN));
+                        }
+                    });
+                    if check_clicked {
+                        self.check_compatibility();
+                    }
+                    ui.label(
+                        RichText::new("Probes run in the background and may take a few seconds.")
+                            .size(10.5)
+                            .color(TEXT_DIM),
+                    );
+                    ui.add_space(12.0);
+
+                    let report = self.compatibility_report.clone();
+                    let (models_status, models_explanation) = report
+                        .as_ref()
+                        .map(|report| {
+                            (
+                                report.models.status,
+                                report.models.explanation.clone(),
+                            )
+                        })
+                        .unwrap_or_else(|| {
+                            (
+                                CompatibilityStatus::Untested,
+                                "Run Check Compatibility to probe /v1/models.".to_owned(),
+                            )
+                        });
+                    show_skill_card(
+                        ui,
+                        "Provider /v1/models",
+                        "Active provider connectivity and model discovery.",
+                        models_status,
+                        &models_explanation,
+                    );
+
+                    for (name, description, probe) in BUILT_IN_SKILLS {
+                        let (status, explanation) = match probe {
+                            SkillProbe::Streaming => report
+                                .as_ref()
+                                .map(|report| {
+                                    (
+                                        report.streaming.status,
+                                        report.streaming.explanation.clone(),
+                                    )
+                                })
+                                .unwrap_or_else(|| {
+                                    (
+                                        CompatibilityStatus::Untested,
+                                        "Run Check Compatibility to test streaming deltas."
+                                            .to_owned(),
+                                    )
+                                }),
+                            SkillProbe::Reasoning => report
+                                .as_ref()
+                                .map(|report| {
+                                    (
+                                        report.reasoning.status,
+                                        report.reasoning.explanation.clone(),
+                                    )
+                                })
+                                .unwrap_or_else(|| {
+                                    (
+                                        CompatibilityStatus::Untested,
+                                        "Run Check Compatibility to test thinking and reasoning_effort."
+                                            .to_owned(),
+                                    )
+                                }),
+                            SkillProbe::Local(explanation) => {
+                                (CompatibilityStatus::Supported, explanation.to_owned())
+                            }
+                        };
+                        show_skill_card(ui, name, description, status, &explanation);
+                    }
+                },
+            );
         });
     }
 
@@ -1348,6 +2782,38 @@ impl DesktopApp {
                             .color(TEXT_SECONDARY),
                     );
                 });
+
+                ui.add_space(14.0);
+                ui.label(
+                    RichText::new("Reasoning Effort")
+                        .size(12.0)
+                        .color(TEXT_SECONDARY),
+                );
+                ui.add_space(4.0);
+                let mut effort = self.draft_config.reasoning_effort;
+                egui::ComboBox::from_id_salt("reasoning_effort_selector")
+                    .selected_text(effort.label())
+                    .width((field_width * 0.55).max(180.0))
+                    .show_ui(ui, |ui| {
+                        for option in ReasoningEffort::ALL {
+                            ui.selectable_value(&mut effort, option, option.label());
+                        }
+                    });
+                if effort != self.draft_config.reasoning_effort {
+                    self.draft_config.reasoning_effort = effort;
+                }
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(concat!(
+                            "Thinking off strips reasoning tags and omits reasoning_effort. ",
+                            "LM Studio may ignore this field; non-reasoning models may return HTTP 400."
+                        ))
+                        .size(11.0)
+                        .color(TEXT_DIM),
+                    )
+                    .wrap(),
+                );
 
                 if is_offline {
                     ui.add_space(6.0);
@@ -1506,7 +2972,81 @@ impl DesktopApp {
                             .color(TEXT_SECONDARY),
                     );
                 }
+                ui.label(
+                    RichText::new(format!(
+                        "Thinking: {} · Reasoning effort: {}",
+                        if self.active_config.thinking { "On" } else { "Off" },
+                        self.active_config.reasoning_effort.label()
+                    ))
+                    .size(12.0)
+                    .color(TEXT_SECONDARY),
+                );
             });
+    }
+}
+
+fn compatibility_colors(status: CompatibilityStatus) -> (Color32, Color32, Color32) {
+    match status {
+        CompatibilityStatus::Supported => (SUCCESS_BG, SUCCESS_BORDER, SUCCESS_TEXT),
+        CompatibilityStatus::Unsupported => (
+            BG_ERROR_BUBBLE,
+            STROKE_ERROR_BUBBLE,
+            ERROR_TEXT,
+        ),
+        CompatibilityStatus::PartialIgnored => {
+            (ACCENT_BG_SOFT, ACCENT_BORDER_SOFT, ACCENT_TEXT)
+        }
+        CompatibilityStatus::Untested => (BG_SURFACE_ELEVATED, BORDER_HAIRLINE, TEXT_DIM),
+    }
+}
+
+fn show_skill_card(
+    ui: &mut egui::Ui,
+    name: &str,
+    description: &str,
+    status: CompatibilityStatus,
+    explanation: &str,
+) {
+    Frame::new()
+        .fill(BG_SURFACE)
+        .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(12, 9))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(name).size(12.5).strong().color(TEXT_PRIMARY));
+                let (background, border, foreground) = compatibility_colors(status);
+                Frame::new()
+                    .fill(background)
+                    .stroke(Stroke::new(1.0, border))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::symmetric(8, 3))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(status.label()).size(10.5).color(foreground));
+                    });
+            });
+            ui.add(
+                egui::Label::new(RichText::new(description).size(11.0).color(TEXT_DIM)).wrap(),
+            );
+            ui.add(
+                egui::Label::new(RichText::new(explanation).size(11.0).color(TEXT_SECONDARY))
+                    .wrap(),
+            );
+        });
+    ui.add_space(8.0);
+}
+
+fn boot_progress(elapsed: Duration) -> f32 {
+    (elapsed.as_secs_f32() / BOOT_DURATION.as_secs_f32()).clamp(0.0, 1.0)
+}
+
+fn boot_status(progress: f32) -> &'static str {
+    if progress < 0.34 {
+        "Initializing core..."
+    } else if progress < 0.72 {
+        "Loading workspace..."
+    } else {
+        "Ready"
     }
 }
 
@@ -1545,12 +3085,71 @@ fn show_starter_chip(ui: &mut egui::Ui, prompt: &str, width: f32) -> bool {
     response.clicked()
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ContentSegment {
+    Prose(String),
+    Code {
+        language: String,
+        code: String,
+        closed: bool,
+    },
+}
+
+/// Split Markdown prose and fenced code without external parsing crates.
+pub fn split_fenced_code_blocks(input: &str) -> Vec<ContentSegment> {
+    let mut segments = Vec::new();
+    let mut prose = String::new();
+    let mut open_code: Option<(String, String)> = None;
+
+    for line in input.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        let fence = trimmed.strip_prefix("```");
+        let closing_fence = open_code.is_some()
+            && fence
+                .map(|after| after.trim().is_empty())
+                .unwrap_or(false);
+        if closing_fence {
+            let (language, code_text) = open_code.take().unwrap();
+            segments.push(ContentSegment::Code {
+                language,
+                code: code_text,
+                closed: true,
+            });
+        } else if let Some((_, code)) = open_code.as_mut() {
+            code.push_str(line);
+        } else if let Some(after) = fence {
+            if !prose.is_empty() {
+                segments.push(ContentSegment::Prose(std::mem::take(&mut prose)));
+            }
+            open_code = Some((after.trim().to_owned(), String::new()));
+        } else {
+            prose.push_str(line);
+        }
+    }
+
+    if let Some((language, code)) = open_code {
+        segments.push(ContentSegment::Code {
+            language,
+            code,
+            closed: false,
+        });
+    } else if !prose.is_empty() {
+        segments.push(ContentSegment::Prose(prose));
+    }
+    segments
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum BubbleAction {
     None,
     Copy,
     Retry,
     Edit,
+    CopyCode {
+        scope: usize,
+        block: usize,
+        code: String,
+    },
 }
 
 fn latest_user_message_index(messages: &[DisplayMessage]) -> Option<usize> {
@@ -1581,13 +3180,133 @@ fn format_char_count(text: &str) -> String {
     }
 }
 
-fn show_message_bubble(
+/// Build a self-contained coding request without relying on UI state.
+pub fn build_coding_prompt(
+    language: CodingLanguage,
+    instruction: &str,
+    code: &str,
+    action: CodingAction,
+) -> String {
+    let instruction = if instruction.trim().is_empty() {
+        "No additional instruction."
+    } else {
+        instruction.trim()
+    };
+    format!(
+        "Language: {}\nTask: {}\nInstruction: {}\n\nCode/context:\n{}\n\nRequested response: {}",
+        language.label(),
+        action.label(),
+        instruction,
+        code,
+        action.response_instruction()
+    )
+}
+
+fn show_content_segments(
+    ui: &mut egui::Ui,
+    content: &str,
+    max_width: f32,
+    copy_scope: usize,
+    copied_code: Option<usize>,
+    streaming: bool,
+    text_color: Color32,
+) -> Option<BubbleAction> {
+    let mut action = None;
+    let mut code_index = 0usize;
+    for segment in split_fenced_code_blocks(content) {
+        match segment {
+            ContentSegment::Prose(text) => {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(text)
+                            .size(13.5)
+                            .line_height(Some(20.5))
+                            .color(text_color),
+                    )
+                    .wrap()
+                    .selectable(true),
+                );
+            }
+            ContentSegment::Code {
+                language,
+                code,
+                closed,
+            } => {
+                let copy_id = copy_scope
+                    .saturating_mul(1000)
+                    .saturating_add(code_index);
+                let is_copied = copied_code == Some(copy_id);
+                Frame::new()
+                    .fill(BG_INPUT_WELL)
+                    .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.set_max_width(max_width);
+                        ui.horizontal(|ui| {
+                            let language_label = if language.trim().is_empty() {
+                                "code"
+                            } else {
+                                language.as_str()
+                            };
+                            ui.label(
+                                RichText::new(language_label)
+                                    .size(10.0)
+                                    .color(ACCENT_TEXT),
+                            );
+                            if !closed && streaming {
+                                ui.label(RichText::new("streaming...").size(10.0).color(TEXT_DIM));
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let label = if is_copied { "Copied" } else { "Copy code" };
+                                let button = egui::Button::new(
+                                    RichText::new(label).size(10.5).color(if is_copied {
+                                        ACCENT_CYAN
+                                    } else {
+                                        TEXT_SECONDARY
+                                    }),
+                                )
+                                .fill(BG_SURFACE_ELEVATED)
+                                .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
+                                .corner_radius(CornerRadius::same(6))
+                                .min_size(Vec2::new(76.0, 22.0));
+                                if ui.add(button).clicked() {
+                                    action = Some(BubbleAction::CopyCode {
+                                        scope: copy_scope,
+                                        block: code_index,
+                                        code: code.clone(),
+                                    });
+                                }
+                            });
+                        });
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(code.clone())
+                                    .font(FontId::monospace(12.5))
+                                    .color(TEXT_PRIMARY),
+                            )
+                            .wrap()
+                            .selectable(true),
+                        );
+                    });
+                code_index += 1;
+            }
+        }
+        ui.add_space(8.0);
+    }
+    action
+}
+
+fn show_message_bubble_rich(
     ui: &mut egui::Ui,
     message: &DisplayMessage,
     max_width: f32,
     is_copied: bool,
     can_edit: bool,
     can_retry: bool,
+    copy_scope: usize,
+    copied_code: Option<usize>,
+    streaming: bool,
 ) -> BubbleAction {
     let mut action = BubbleAction::None;
 
@@ -1595,7 +3314,9 @@ fn show_message_bubble(
         MessageRole::User => {
             ui.with_layout(Layout::top_down(Align::Max), |ui| {
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
                         let (avatar_rect, _) =
                             ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
                         paint_user_avatar(ui.painter(), avatar_rect.center());
@@ -1613,13 +3334,23 @@ fn show_message_bubble(
                     });
                 });
                 ui.add_space(4.0);
+                let text_width = ui
+                    .painter()
+                    .layout_no_wrap(
+                        message.content.clone(),
+                        FontId::proportional(13.5),
+                        Color32::WHITE,
+                    )
+                    .size()
+                    .x;
+                let content_width = text_width.clamp(40.0, max_width.max(40.0));
                 Frame::new()
                     .fill(BG_USER_BUBBLE)
                     .stroke(Stroke::new(1.0, STROKE_USER_BUBBLE))
                     .corner_radius(CornerRadius::same(14))
                     .inner_margin(Margin::symmetric(16, 12))
                     .show(ui, |ui| {
-                        ui.set_max_width(max_width);
+                        ui.set_width(content_width);
                         ui.with_layout(Layout::top_down(Align::Min), |ui| {
                             ui.add(
                                 egui::Label::new(
@@ -1707,22 +3438,23 @@ fn show_message_bubble(
                         .inner_margin(Margin::symmetric(16, 12))
                         .show(ui, |ui| {
                             ui.set_max_width(max_width);
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&message.content)
-                                        .size(13.5)
-                                        .line_height(Some(20.5))
-                                        .color(text_color),
-                                )
-                                .wrap()
-                                .selectable(true),
-                            );
+                            if let Some(content_action) = show_content_segments(
+                                ui,
+                                &message.content,
+                                max_width,
+                                copy_scope,
+                                copied_code,
+                                streaming,
+                                text_color,
+                            ) {
+                                action = content_action;
+                            }
                         });
 
                     if !is_error || can_retry {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
-                            if !is_error {
+                            if !is_error && !message.content.trim().is_empty() {
                                 let copy_label = if is_copied { "Copied" } else { "Copy" };
                                 let copy_color = if is_copied { ACCENT_CYAN } else { TEXT_DIM };
                                 let btn = egui::Button::new(
@@ -1802,14 +3534,31 @@ fn show_thinking_bubble(ui: &mut egui::Ui) {
     });
 }
 
-fn show_send_button(ui: &mut egui::Ui, is_busy: bool, width: f32) -> bool {
-    let (fill, text_color, label) = if is_busy {
-        (BG_SURFACE_ELEVATED, TEXT_DIM, "Sending...")
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SendButtonAction {
+    None,
+    Send,
+    Stop,
+}
+
+fn show_send_button(ui: &mut egui::Ui, is_busy: bool, width: f32) -> SendButtonAction {
+    let (fill, text_color, label, action) = if is_busy {
+        (
+            BG_ERROR_BUBBLE,
+            ERROR_TEXT,
+            "Stop",
+            SendButtonAction::Stop,
+        )
     } else {
-        (ACCENT_BLUE, Color32::from_rgb(245, 251, 255), "Send")
+        (
+            ACCENT_BLUE,
+            Color32::from_rgb(245, 251, 255),
+            "Send",
+            SendButtonAction::Send,
+        )
     };
     let stroke = if is_busy {
-        Stroke::new(1.0, BORDER_HAIRLINE)
+        Stroke::new(1.0, STROKE_ERROR_BUBBLE)
     } else {
         Stroke::new(1.0, ACCENT_CYAN.gamma_multiply(0.5))
     };
@@ -1818,14 +3567,37 @@ fn show_send_button(ui: &mut egui::Ui, is_busy: bool, width: f32) -> bool {
         .stroke(stroke)
         .corner_radius(CornerRadius::same(9))
         .min_size(Vec2::new(width, 32.0));
-    ui.add_enabled(!is_busy, button).clicked()
+    if ui.add(button).clicked() {
+        action
+    } else {
+        SendButtonAction::None
+    }
 }
 
 /// Custom-painted restrained geometric arc/core emblem for J.A.R.V.I.S.
 fn paint_core_emblem(painter: &Painter, center: egui::Pos2, radius: f32, glow: bool) {
+    paint_core_emblem_animated(painter, center, radius, glow, 0.0, 1.0);
+}
+
+fn paint_core_emblem_animated(
+    painter: &Painter,
+    center: egui::Pos2,
+    radius: f32,
+    glow: bool,
+    rotation: f32,
+    pulse: f32,
+) {
     if glow {
-        painter.circle_filled(center, radius * 1.18, ACCENT_CYAN.gamma_multiply(0.08));
-        painter.circle_filled(center, radius * 0.85, ACCENT_BLUE.gamma_multiply(0.10));
+        painter.circle_filled(
+            center,
+            radius * 1.18,
+            ACCENT_CYAN.gamma_multiply(0.08 * pulse),
+        );
+        painter.circle_filled(
+            center,
+            radius * 0.85,
+            ACCENT_BLUE.gamma_multiply(0.10 * pulse),
+        );
     }
 
     // Subtle dark backing disc.
@@ -1837,7 +3609,7 @@ fn paint_core_emblem(painter: &Painter, center: egui::Pos2, radius: f32, glow: b
     let dim_stroke = Stroke::new((radius * 0.08).clamp(1.0, 1.8), ACCENT_BORDER_SOFT);
     painter.circle_stroke(center, outer_r, dim_stroke);
     for i in 0..3 {
-        let start = i as f32 * (TAU / 3.0) - PI * 0.5 + 0.18;
+        let start = i as f32 * (TAU / 3.0) - PI * 0.5 + 0.18 + rotation;
         let end = start + (TAU / 3.0) - 0.52;
         paint_arc(painter, center, outer_r, start, end, 14, outer_stroke);
     }
@@ -1929,6 +3701,22 @@ fn paint_nav_icon(painter: &Painter, tab: Tab, center: egui::Pos2, color: Color3
                 stroke,
             );
         }
+        Tab::Memory => {
+            let book = Rect::from_center_size(center, Vec2::new(11.0, 13.0));
+            painter.rect_stroke(book, CornerRadius::same(2), stroke, StrokeKind::Inside);
+            painter.line_segment(
+                [pos2(center.x, book.top() + 2.0), pos2(center.x, book.bottom() - 2.0)],
+                stroke,
+            );
+        }
+        Tab::Skills => {
+            painter.circle_stroke(center, 5.5, stroke);
+            painter.circle_filled(center, 1.8, color);
+            painter.line_segment(
+                [pos2(center.x - 7.0, center.y), pos2(center.x + 7.0, center.y)],
+                stroke,
+            );
+        }
         Tab::Connections => {
             painter.circle_stroke(center, 5.2, stroke);
             painter.circle_filled(center, 1.8, color);
@@ -1951,6 +3739,24 @@ fn format_timestamp_utc(secs_since_epoch: u64) -> String {
     format!("{hours:02}:{minutes:02} UTC")
 }
 
+/// Rolling conversation window: how many past user/assistant messages are
+/// replayed to the model with each request (oldest beyond this are dropped).
+const MAX_HISTORY_MESSAGES: usize = 12;
+
+fn history_request_messages(messages: &[DisplayMessage]) -> Vec<Message> {
+    let kept: Vec<&DisplayMessage> = messages
+        .iter()
+        .filter(|message| matches!(message.role, MessageRole::User | MessageRole::Assistant))
+        .collect();
+    kept.iter()
+        .skip(kept.len().saturating_sub(MAX_HISTORY_MESSAGES))
+        .map(|message| match message.role {
+            MessageRole::User => Message::user(message.content.clone()),
+            _ => Message::assistant(message.content.clone()),
+        })
+        .collect()
+}
+
 fn truncate_with_ellipsis(input: &str, max_chars: usize) -> String {
     let count = input.chars().count();
     if count <= max_chars || max_chars <= 1 {
@@ -1964,7 +3770,17 @@ fn truncate_with_ellipsis(input: &str, max_chars: usize) -> String {
 
 impl eframe::App for DesktopApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.poll_events();
+        self.poll_events(ui.ctx());
+        if !self.boot.complete {
+            self.show_boot_splash(ui);
+            if !self.boot.complete {
+                return;
+            }
+        }
+        let escape_pressed = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+        if escape_pressed && self.active_stream.is_some() {
+            self.cancel_active_stream();
+        }
 
         if self.tab == Tab::Assistant
             && ui.input_mut(|i| {
@@ -2003,13 +3819,17 @@ impl eframe::App for DesktopApp {
                 match self.tab {
                     Tab::Assistant => self.show_assistant(ui),
                     Tab::Coding => self.show_coding(ui),
+                    Tab::Memory => self.show_memory(ui),
+                    Tab::Skills => self.show_skills(ui),
                     Tab::Connections => self.show_connections(ui),
                 }
             });
 
-        if self.pending_chat.is_some()
+        if self.active_stream.is_some()
+            || self.pending_chat.is_some()
             || self.pending_swap.is_some()
             || self.pending_test.is_some()
+            || self.pending_compatibility.is_some()
             || self.copied_message.is_some()
         {
             ui.ctx().request_repaint_after(REPAINT_INTERVAL);
@@ -2020,6 +3840,18 @@ impl eframe::App for DesktopApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn boot_progress_and_status_cover_the_five_second_launch() {
+        assert_eq!(boot_progress(Duration::ZERO), 0.0);
+        assert!((boot_progress(Duration::from_millis(2500)) - 0.5).abs() < 0.001);
+        assert_eq!(boot_progress(BOOT_DURATION), 1.0);
+        assert_eq!(boot_progress(Duration::from_secs(9)), 1.0);
+        assert_eq!(boot_status(0.0), "Initializing core...");
+        assert_eq!(boot_status(0.5), "Loading workspace...");
+        assert_eq!(boot_status(1.0), "Ready");
+        assert!(BootSplash::new().complete);
+    }
 
     #[test]
     fn timestamp_formatter_uses_utc_hh_mm() {
@@ -2050,6 +3882,45 @@ mod tests {
             },
         ];
         assert!(has_user_turn(&with_user));
+    }
+
+    #[test]
+    fn history_replays_recent_turns_and_drops_errors() {
+        let display = |role: MessageRole, content: &str| DisplayMessage {
+            role,
+            content: content.to_owned(),
+            timestamp: "00:00 UTC".to_owned(),
+        };
+        let messages = vec![
+            display(MessageRole::Assistant, "greeting"),
+            display(MessageRole::User, "q1"),
+            display(MessageRole::Assistant, "a1"),
+            display(MessageRole::Error, "boom"),
+        ];
+        let replayed = history_request_messages(&messages);
+        assert_eq!(
+            replayed,
+            vec![
+                Message::assistant("greeting"),
+                Message::user("q1"),
+                Message::assistant("a1"),
+            ]
+        );
+    }
+
+    #[test]
+    fn history_keeps_only_the_most_recent_window() {
+        let messages: Vec<DisplayMessage> = (0..20)
+            .map(|i| DisplayMessage {
+                role: MessageRole::User,
+                content: format!("m{i}"),
+                timestamp: "00:00 UTC".to_owned(),
+            })
+            .collect();
+        let replayed = history_request_messages(&messages);
+        assert_eq!(replayed.len(), MAX_HISTORY_MESSAGES);
+        assert_eq!(replayed.last().unwrap().content, "m19");
+        assert_eq!(replayed.first().unwrap().content, "m8");
     }
 
     #[test]
@@ -2101,5 +3972,107 @@ mod tests {
     fn char_counter_formats_singular_and_plural() {
         assert_eq!(format_char_count("a"), "1 char");
         assert_eq!(format_char_count("hello"), "5 chars");
+    }
+
+    #[test]
+    fn fenced_splitter_preserves_prose_only_input() {
+        assert_eq!(
+            split_fenced_code_blocks("plain prose"),
+            vec![ContentSegment::Prose("plain prose".to_owned())]
+        );
+    }
+
+    #[test]
+    fn fenced_splitter_handles_single_and_multiple_blocks() {
+        let single = split_fenced_code_blocks("Before\n```rust\nfn main() {}\n```\nAfter");
+        assert_eq!(single.len(), 3);
+        match &single[1] {
+            ContentSegment::Code {
+                language,
+                code,
+                closed,
+            } => {
+                assert_eq!(language, "rust");
+                assert!(code.contains("fn main()"));
+                assert!(closed);
+            }
+            other => panic!("expected code block, got {other:?}"),
+        }
+
+        let multiple = split_fenced_code_blocks(
+            "```python\nprint(1)\n```\ntext\n```js\nlet x = 1;\n```",
+        );
+        let code_blocks = multiple
+            .iter()
+            .filter(|segment| matches!(segment, ContentSegment::Code { .. }))
+            .count();
+        assert_eq!(code_blocks, 2);
+    }
+
+    #[test]
+    fn fenced_splitter_keeps_unclosed_streaming_block() {
+        let segments = split_fenced_code_blocks("before\n```rust\nfn main() {");
+        assert!(matches!(
+            segments.last(),
+            Some(ContentSegment::Code {
+                closed: false,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn coding_prompt_combines_language_instruction_code_and_action() {
+        let prompt = build_coding_prompt(
+            CodingLanguage::Rust,
+            "focus on ownership",
+            "fn main() {}",
+            CodingAction::FindBugs,
+        );
+        assert!(prompt.contains("Language: Rust"));
+        assert!(prompt.contains("Task: Find Bugs"));
+        assert!(prompt.contains("Instruction: focus on ownership"));
+        assert!(prompt.contains("fn main() {}"));
+        assert!(prompt.contains("bugs, edge cases"));
+    }
+
+    #[test]
+    fn assistant_and_coding_request_targets_are_isolated() {
+        let (command_tx, _command_rx) = mpsc::channel();
+        let (event_tx, event_rx) = mpsc::channel();
+        let mut app = DesktopApp::new(
+            command_tx,
+            event_tx,
+            event_rx,
+            ConnectionConfig::offline(),
+            "offline",
+            "local echo",
+        );
+        app.push_target_message(
+            RequestTarget::Assistant,
+            MessageRole::User,
+            "assistant prompt".to_owned(),
+            None,
+        );
+        app.push_target_message(
+            RequestTarget::Coding,
+            MessageRole::User,
+            "coding prompt".to_owned(),
+            None,
+        );
+        assert_eq!(app.messages.len(), 2);
+        assert_eq!(app.coding_messages.len(), 1);
+        assert_eq!(app.coding_messages[0].content, "coding prompt");
+        assert_eq!(app.message_metadata.len(), app.messages.len());
+        assert_eq!(app.coding_metadata.len(), app.coding_messages.len());
+
+        app.active_stream = Some(ActiveStream {
+            request_id: 42,
+            target: RequestTarget::Coding,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(app.stream_matches(42, RequestTarget::Coding));
+        assert!(!app.stream_matches(42, RequestTarget::Assistant));
+        assert!(!app.stream_matches(41, RequestTarget::Coding));
     }
 }

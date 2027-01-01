@@ -5,6 +5,8 @@
 
 use std::error::Error;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 /// One role/content message in the provider contract.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,6 +22,26 @@ impl Message {
             content: content.into(),
         }
     }
+
+    pub fn system(content: impl Into<String>) -> Self {
+        Self {
+            role: "system".to_owned(),
+            content: content.into(),
+        }
+    }
+
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Self {
+            role: "assistant".to_owned(),
+            content: content.into(),
+        }
+    }
+}
+
+/// Completion status for a streaming chat request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StreamCompletion {
+    pub cancelled: bool,
 }
 
 /// Errors produced by validation or a chat provider.
@@ -47,6 +69,25 @@ impl Error for ChatError {}
 /// Contract implemented by every chat backend.
 pub trait ChatProvider {
     fn chat(&mut self, messages: Vec<Message>) -> Result<String, ChatError>;
+
+    /// Stream provider text through `on_delta`. Providers without native
+    /// streaming support use the existing single-chunk `chat` implementation.
+    fn chat_stream(
+        &mut self,
+        messages: Vec<Message>,
+        on_delta: &mut dyn FnMut(String),
+        cancel: Arc<AtomicBool>,
+    ) -> Result<StreamCompletion, ChatError> {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(StreamCompletion { cancelled: true });
+        }
+        let response = self.chat(messages)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(StreamCompletion { cancelled: true });
+        }
+        on_delta(response);
+        Ok(StreamCompletion::default())
+    }
 }
 
 /// Sends user messages through any `ChatProvider` implementation.
@@ -69,13 +110,68 @@ impl<P: ChatProvider> ChatService<P> {
         if message.trim().is_empty() {
             return Err(ChatError::BlankMessage);
         }
+        self.chat_with_messages(vec![Message::user(message)])
+    }
 
-        let response = self.provider.chat(vec![Message::user(message)])?;
+    /// Send a complete message list, including optional system/context messages.
+    /// At least one non-blank user message is required.
+    pub fn chat_with_messages(&mut self, messages: Vec<Message>) -> Result<String, ChatError> {
+        if !has_nonblank_user_message(&messages) {
+            return Err(ChatError::BlankMessage);
+        }
+        let response = self.provider.chat(messages)?;
         if response.trim().is_empty() {
             return Err(ChatError::EmptyProviderResponse);
         }
         Ok(response)
     }
+
+    /// Validate and stream one user message through the active provider.
+    pub fn chat_stream(
+        &mut self,
+        message: &str,
+        on_delta: &mut dyn FnMut(String),
+        cancel: Arc<AtomicBool>,
+    ) -> Result<StreamCompletion, ChatError> {
+        if message.trim().is_empty() {
+            return Err(ChatError::BlankMessage);
+        }
+        self.chat_stream_with_messages(vec![Message::user(message)], on_delta, cancel)
+    }
+
+    /// Stream a complete message list. Context messages stay invisible to callers'
+    /// display layer because only provider deltas are passed to `on_delta`.
+    pub fn chat_stream_with_messages(
+        &mut self,
+        messages: Vec<Message>,
+        on_delta: &mut dyn FnMut(String),
+        cancel: Arc<AtomicBool>,
+    ) -> Result<StreamCompletion, ChatError> {
+        if !has_nonblank_user_message(&messages) {
+            return Err(ChatError::BlankMessage);
+        }
+
+        let mut received_text = false;
+        let mut callback = |text: String| {
+            if !text.trim().is_empty() {
+                received_text = true;
+            }
+            on_delta(text);
+        };
+        let completion = self
+            .provider
+            .chat_stream(messages, &mut callback, cancel)?;
+        if !completion.cancelled && !received_text {
+            return Err(ChatError::EmptyProviderResponse);
+        }
+        Ok(completion)
+    }
+}
+
+fn has_nonblank_user_message(messages: &[Message]) -> bool {
+    messages.iter().any(|message| {
+        message.role.eq_ignore_ascii_case("user") && !message.content.trim().is_empty()
+    })
 }
 
 #[cfg(test)]
@@ -125,6 +221,29 @@ mod tests {
         assert_eq!(second.chat("Hello").unwrap(), "second response");
         assert_eq!(first.provider().calls.len(), 1);
         assert_eq!(second.provider().calls.len(), 1);
+    }
+
+    #[test]
+    fn message_list_preserves_system_context() {
+        let mut service = ChatService::new(FakeProvider::new("context response"));
+        let messages = vec![Message::system("Reference note"), Message::user("Hello")];
+
+        let result = service.chat_with_messages(messages.clone()).unwrap();
+
+        assert_eq!(result, "context response");
+        assert_eq!(service.provider().calls, vec![messages.clone()]);
+
+        let mut chunks = Vec::new();
+        let completion = service
+            .chat_stream_with_messages(
+                messages.clone(),
+                &mut |text| chunks.push(text),
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            )
+            .unwrap();
+        assert!(!completion.cancelled);
+        assert_eq!(chunks.concat(), "context response");
+        assert_eq!(service.provider().calls, vec![messages.clone(), messages]);
     }
 
     #[test]

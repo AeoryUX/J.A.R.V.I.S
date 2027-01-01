@@ -8,14 +8,16 @@ use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::net::ToSocketAddrs;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use crate::core::chat::{ChatError, ChatProvider, Message};
+use crate::core::chat::{ChatError, ChatProvider, Message, StreamCompletion};
 
 pub const DEFAULT_LM_STUDIO_URL: &str = "http://localhost:1234";
 pub const DEFAULT_LM_STUDIO_BASE_URL: &str = "http://localhost:1234/v1";
 pub const DEFAULT_OLLAMA_BASE_URL: &str = "http://localhost:11434/v1";
-const DEFAULT_SYSTEM_PROMPT: &str = "You are J.A.R.V.I.S., a helpful local assistant.";
+pub const DEFAULT_SYSTEM_PROMPT: &str = "You are J.A.R.V.I.S., a helpful local assistant.";
 const DEFAULT_PROVIDER_NAME: &str = "OpenAI-Compatible";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
@@ -69,6 +71,130 @@ impl ProviderPreset {
     }
 }
 
+/// Optional OpenAI-compatible reasoning effort. `Default` omits the field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReasoningEffort {
+    Default,
+    Low,
+    Medium,
+    High,
+    ExtraHigh,
+    Max,
+}
+
+impl ReasoningEffort {
+    pub const ALL: [Self; 6] = [
+        Self::Default,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::ExtraHigh,
+        Self::Max,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+            Self::ExtraHigh => "Extra High",
+            Self::Max => "Max",
+        }
+    }
+
+    pub fn value(self) -> Option<&'static str> {
+        match self {
+            Self::Default => None,
+            Self::Low => Some("low"),
+            Self::Medium => Some("medium"),
+            Self::High => Some("high"),
+            Self::ExtraHigh => Some("xhigh"),
+            Self::Max => Some("max"),
+        }
+    }
+}
+
+impl Default for ReasoningEffort {
+    fn default() -> Self {
+        Self::Default
+    }
+}
+
+/// User-facing result of a lightweight provider capability probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompatibilityStatus {
+    Supported,
+    Unsupported,
+    PartialIgnored,
+    Untested,
+}
+
+impl CompatibilityStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Supported => "Supported",
+            Self::Unsupported => "Unsupported",
+            Self::PartialIgnored => "Partial / Ignored",
+            Self::Untested => "Untested",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompatibilityProbe {
+    pub status: CompatibilityStatus,
+    pub explanation: String,
+}
+
+impl CompatibilityProbe {
+    pub fn new(status: CompatibilityStatus, explanation: impl Into<String>) -> Self {
+        Self {
+            status,
+            explanation: explanation.into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompatibilityReport {
+    pub models: CompatibilityProbe,
+    pub streaming: CompatibilityProbe,
+    pub reasoning: CompatibilityProbe,
+}
+
+impl CompatibilityReport {
+    pub fn offline() -> Self {
+        Self {
+            models: CompatibilityProbe::new(
+                CompatibilityStatus::Supported,
+                "Offline Echo needs no /v1/models request.",
+            ),
+            streaming: CompatibilityProbe::new(
+                CompatibilityStatus::Supported,
+                "Offline Echo uses the local single-chunk path.",
+            ),
+            reasoning: CompatibilityProbe::new(
+                CompatibilityStatus::PartialIgnored,
+                "Offline Echo does not perform model reasoning.",
+            ),
+        }
+    }
+}
+
+/// Map an optional probe to a stable badge. `None` means the probe was not run;
+/// `Ok(false)` means the endpoint responded but did not provide the capability.
+pub fn compatibility_status_for_probe(
+    result: Option<Result<bool, String>>,
+) -> CompatibilityStatus {
+    match result {
+        None => CompatibilityStatus::Untested,
+        Some(Ok(true)) => CompatibilityStatus::Supported,
+        Some(Ok(false)) => CompatibilityStatus::PartialIgnored,
+        Some(Err(_)) => CompatibilityStatus::Unsupported,
+    }
+}
+
 /// Editable connection settings for switching providers at runtime.
 ///
 /// The API key is intentionally redacted in `Debug` output.
@@ -79,6 +205,7 @@ pub struct ConnectionConfig {
     pub model: String,
     pub api_key: String,
     pub thinking: bool,
+    pub reasoning_effort: ReasoningEffort,
 }
 
 impl ConnectionConfig {
@@ -89,6 +216,7 @@ impl ConnectionConfig {
             model: String::new(),
             api_key: String::new(),
             thinking: false,
+            reasoning_effort: ReasoningEffort::Default,
         }
     }
 
@@ -99,6 +227,7 @@ impl ConnectionConfig {
             model: String::new(),
             api_key: String::new(),
             thinking: false,
+            reasoning_effort: ReasoningEffort::Default,
         }
     }
 
@@ -115,6 +244,7 @@ impl ConnectionConfig {
             model: provider.model().unwrap_or_default().to_owned(),
             api_key: provider.api_key.clone().unwrap_or_default(),
             thinking: provider.thinking(),
+            reasoning_effort: provider.reasoning_effort(),
         }
     }
 
@@ -177,6 +307,7 @@ impl fmt::Debug for ConnectionConfig {
             .field("model", &self.model)
             .field("api_key_set", &!self.api_key.trim().is_empty())
             .field("thinking", &self.thinking)
+            .field("reasoning_effort", &self.reasoning_effort)
             .finish()
     }
 }
@@ -201,6 +332,7 @@ pub struct OpenAiCompatProvider {
     model: Option<String>,
     api_key: Option<String>,
     thinking: bool,
+    reasoning_effort: ReasoningEffort,
     timeout: Duration,
 }
 
@@ -212,6 +344,7 @@ impl fmt::Debug for OpenAiCompatProvider {
             .field("model", &self.model)
             .field("api_key_set", &self.api_key.is_some())
             .field("thinking", &self.thinking)
+            .field("reasoning_effort", &self.reasoning_effort)
             .field("timeout", &self.timeout)
             .finish()
     }
@@ -234,6 +367,7 @@ impl OpenAiCompatProvider {
             model,
             api_key: None,
             thinking,
+            reasoning_effort: ReasoningEffort::Default,
             timeout: DEFAULT_TIMEOUT,
         }
     }
@@ -250,6 +384,7 @@ impl OpenAiCompatProvider {
         Self::new(base_url, model, config.thinking)
             .with_provider_name(config.preset.short_label())
             .with_api_key(api_key)
+            .with_reasoning_effort(config.reasoning_effort)
     }
 
     /// Read LM Studio / OpenAI-compatible configuration from the process environment.
@@ -273,6 +408,12 @@ impl OpenAiCompatProvider {
         self.api_key = api_key
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty());
+        self
+    }
+
+    /// Set the optional reasoning effort sent when thinking is enabled.
+    pub fn with_reasoning_effort(mut self, effort: ReasoningEffort) -> Self {
+        self.reasoning_effort = effort;
         self
     }
 
@@ -314,10 +455,380 @@ impl OpenAiCompatProvider {
         self.thinking
     }
 
+    pub fn reasoning_effort(&self) -> ReasoningEffort {
+        self.reasoning_effort
+    }
+
+    fn effective_reasoning_effort(&self) -> ReasoningEffort {
+        if self.thinking {
+            self.reasoning_effort
+        } else {
+            ReasoningEffort::Default
+        }
+    }
+
     /// Hit `GET /v1/models` on the configured endpoint and return listed model IDs.
     pub fn list_models(&self) -> Result<Vec<String>, ChatError> {
         let response = self.send_request("GET", Endpoint::Models, None)?;
         parse_models_response(&response)
+    }
+
+    /// Run lightweight, non-destructive provider probes for the Skills tab.
+    /// Each probe returns a badge and an explanation instead of panicking.
+    pub fn check_compatibility(config: &ConnectionConfig) -> CompatibilityReport {
+        if config.preset.is_offline() {
+            return CompatibilityReport::offline();
+        }
+
+        let provider = Self::from_config(config).with_timeout(Duration::from_secs(5));
+        let models = match provider.list_models() {
+            Ok(models) if models.is_empty() => CompatibilityProbe::new(
+                CompatibilityStatus::PartialIgnored,
+                "The /v1/models endpoint responded with no model IDs.",
+            ),
+            Ok(models) => CompatibilityProbe::new(
+                CompatibilityStatus::Supported,
+                format!("The /v1/models endpoint returned {} model(s).", models.len()),
+            ),
+            Err(error) => CompatibilityProbe::new(
+                CompatibilityStatus::Unsupported,
+                format!("The /v1/models probe failed: {error}"),
+            ),
+        };
+
+        let mut streaming_config = config.clone();
+        streaming_config.thinking = false;
+        streaming_config.reasoning_effort = ReasoningEffort::Default;
+        let mut streaming_provider =
+            Self::from_config(&streaming_config).with_timeout(Duration::from_secs(5));
+        let streaming = Self::probe_streaming(&mut streaming_provider);
+        let mut reasoning_config = config.clone();
+        reasoning_config.thinking = true;
+        reasoning_config.reasoning_effort = ReasoningEffort::Low;
+        let mut reasoning_provider =
+            Self::from_config(&reasoning_config).with_timeout(Duration::from_secs(5));
+        let reasoning = Self::probe_reasoning(&mut reasoning_provider);
+
+        CompatibilityReport {
+            models,
+            streaming,
+            reasoning,
+        }
+    }
+
+    fn probe_streaming(provider: &mut Self) -> CompatibilityProbe {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut received = false;
+        let mut callback = |_text: String| {
+            received = true;
+        };
+        let result = provider.chat_stream_detailed(
+            vec![Message::user("Reply with OK.")],
+            &mut callback,
+            cancel,
+        );
+        match result {
+            Ok((completion, _)) if completion.cancelled => CompatibilityProbe::new(
+                CompatibilityStatus::Untested,
+                "The streaming probe was cancelled before completion.",
+            ),
+            Ok((_, true)) if received => CompatibilityProbe::new(
+                CompatibilityStatus::Supported,
+                "Native SSE delta content was received.",
+            ),
+            Ok((_, false)) if received => CompatibilityProbe::new(
+                CompatibilityStatus::PartialIgnored,
+                "A JSON response arrived instead of native SSE deltas.",
+            ),
+            Ok(_) => CompatibilityProbe::new(
+                CompatibilityStatus::PartialIgnored,
+                "The probe returned no visible delta content.",
+            ),
+            Err(error) => CompatibilityProbe::new(
+                CompatibilityStatus::Unsupported,
+                format!("The streaming probe failed: {error}"),
+            ),
+        }
+    }
+
+    fn probe_reasoning(provider: &mut Self) -> CompatibilityProbe {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut transcript = String::new();
+        let mut callback = |text: String| {
+            transcript.push_str(&text);
+        };
+        let result = provider.chat_stream_detailed(
+            vec![Message::user("Reply with OK.")],
+            &mut callback,
+            cancel,
+        );
+        match result {
+            Ok((completion, _)) if completion.cancelled => CompatibilityProbe::new(
+                CompatibilityStatus::Untested,
+                "The reasoning probe was cancelled before completion.",
+            ),
+            Ok(_) => {
+                let lower = transcript.to_ascii_lowercase();
+                if lower.contains("<think>")
+                    || lower.contains("<|think|>")
+                    || lower.contains("<|channel")
+                {
+                    CompatibilityProbe::new(
+                        CompatibilityStatus::Supported,
+                        "Reasoning tags were visible in the tiny probe response.",
+                    )
+                } else {
+                    CompatibilityProbe::new(
+                        CompatibilityStatus::PartialIgnored,
+                        "No reasoning tags were visible; thinking or reasoning_effort may be ignored.",
+                    )
+                }
+            }
+            Err(error) => {
+                let message = error.to_string();
+                if message.contains("HTTP 400") || message.contains("HTTP 404") {
+                    CompatibilityProbe::new(
+                        CompatibilityStatus::Unsupported,
+                        format!("The reasoning probe was rejected: {message}"),
+                    )
+                } else {
+                    CompatibilityProbe::new(
+                        CompatibilityStatus::Untested,
+                        format!("The reasoning probe could not be completed: {message}"),
+                    )
+                }
+            }
+        }
+    }
+
+    /// Stream a chat completion through `on_delta` using SSE when available.
+    /// Cancellation is cooperative and is checked between socket reads and events.
+    pub fn chat_stream(
+        &mut self,
+        messages: Vec<Message>,
+        on_delta: &mut dyn FnMut(String),
+        cancel: Arc<AtomicBool>,
+    ) -> Result<StreamCompletion, ChatError> {
+        self.chat_stream_detailed(messages, on_delta, cancel)
+            .map(|(completion, _)| completion)
+    }
+
+    /// Internal probe-friendly result that also records whether the server
+    /// actually used SSE rather than the single-chunk JSON fallback.
+    fn chat_stream_detailed(
+        &mut self,
+        messages: Vec<Message>,
+        on_delta: &mut dyn FnMut(String),
+        cancel: Arc<AtomicBool>,
+    ) -> Result<(StreamCompletion, bool), ChatError> {
+        if messages.is_empty() {
+            return Err(provider_error(format!(
+                "No messages were provided to {}.",
+                self.provider_name
+            )));
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Ok((StreamCompletion { cancelled: true }, false));
+        }
+        let request = build_streaming_request_json_with_reasoning_effort(
+            &messages,
+            self.model.as_deref(),
+            self.thinking,
+            self.effective_reasoning_effort(),
+        );
+        let mut native_stream = false;
+        match self.stream_request(&request, on_delta, cancel, &mut native_stream) {
+            Ok(completion) => Ok((completion, native_stream)),
+            Err(StreamError::Cancelled) => {
+                Ok((StreamCompletion { cancelled: true }, native_stream))
+            }
+            Err(StreamError::Failed(error)) => Err(error),
+        }
+    }
+
+    /// Alias for callers that prefer the verb-first streaming name.
+    pub fn stream_chat(
+        &mut self,
+        messages: Vec<Message>,
+        on_delta: &mut dyn FnMut(String),
+        cancel: Arc<AtomicBool>,
+    ) -> Result<StreamCompletion, ChatError> {
+        self.chat_stream(messages, on_delta, cancel)
+    }
+
+    fn stream_request(
+        &self,
+        request: &str,
+        on_delta: &mut dyn FnMut(String),
+        cancel: Arc<AtomicBool>,
+        native_stream: &mut bool,
+    ) -> Result<StreamCompletion, StreamError> {
+        let started = Instant::now();
+        let url = HttpUrl::parse(&self.base_url, Endpoint::ChatCompletions)?;
+        let auth_header = match &self.api_key {
+            Some(key) => {
+                validate_api_key(key)?;
+                format!("Authorization: Bearer {}\r\n", key)
+            }
+            None => String::new(),
+        };
+        let mut stream = self.open_stream(&url)?;
+        let request_head = format!(
+            "POST {} HTTP/1.1\r\nHost: {}\r\n{}Content-Type: application/json\r\nAccept: text/event-stream, application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            url.path,
+            url.host_header,
+            auth_header,
+            request.len(),
+            request,
+        );
+        stream
+            .write_all(request_head.as_bytes())
+            .map_err(|error| StreamError::Failed(self.io_error("write", error)))?;
+
+        let mut raw = StreamingReader::new(
+            &mut stream,
+            &self.provider_name,
+            self.timeout,
+            started,
+            cancel.clone(),
+        );
+        let header_bytes = raw.read_until(b"\r\n\r\n", 16 * 1024)?;
+        let head = parse_stream_head(&header_bytes, &self.provider_name)?;
+        *native_stream = head.content_type == ResponseContentType::EventStream;
+        let response = head.response;
+        let mut body = DecodedBodyReader::new(raw, response);
+
+        if response.status < 200 || response.status >= 300 {
+            let body_bytes = body.read_to_end()?;
+            return Err(StreamError::Failed(http_status_error(
+                &self.provider_name,
+                response,
+                &body_bytes,
+            )));
+        }
+
+        if head.content_type == ResponseContentType::Json {
+            let body_bytes = body.read_to_end()?;
+            if cancel.load(Ordering::Relaxed) {
+                return Err(StreamError::Cancelled);
+            }
+            let text = String::from_utf8(body_bytes).map_err(|_| {
+                StreamError::Failed(provider_error(format!(
+                    "{} response was not UTF-8",
+                    self.provider_name
+                )))
+            })?;
+            let content = parse_response(&text)?;
+            let mut sanitizer = StreamingSanitizer::new(self.thinking);
+            if cancel.load(Ordering::Relaxed) {
+                return Err(StreamError::Cancelled);
+            }
+            let visible = sanitizer.push(&content);
+            if !visible.is_empty() {
+                on_delta(visible);
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return Err(StreamError::Cancelled);
+            }
+            let tail = sanitizer.finish();
+            if !tail.is_empty() {
+                on_delta(tail);
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return Err(StreamError::Cancelled);
+            }
+            return Ok(StreamCompletion::default());
+        }
+
+        let mut sanitizer = StreamingSanitizer::new(self.thinking);
+        while let Some(line_bytes) = body.read_line()? {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(StreamError::Cancelled);
+            }
+            let line = std::str::from_utf8(&line_bytes).map_err(|_| {
+                StreamError::Failed(provider_error(format!(
+                    "{} returned a non-UTF-8 SSE line",
+                    self.provider_name
+                )))
+            })?;
+            if line.is_empty() || line.starts_with(':') {
+                continue;
+            }
+            let Some(data) = line.strip_prefix("data:") else {
+                continue;
+            };
+            let data = data.strip_prefix(' ').unwrap_or(data);
+            if data.trim().is_empty() {
+                continue;
+            }
+            if data.trim() == "[DONE]" {
+                break;
+            }
+            match parse_stream_event(data, &self.provider_name)? {
+                StreamEvent::Delta(Some(content)) if !content.is_empty() => {
+                    let visible = sanitizer.push(&content);
+                    if !visible.is_empty() {
+                        on_delta(visible);
+                    }
+                }
+                StreamEvent::Delta(_) => {}
+                StreamEvent::Error(message) => {
+                    return Err(StreamError::Failed(provider_error(format!(
+                        "{} returned an error: {}",
+                        self.provider_name, message
+                    ))));
+                }
+            }
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(StreamError::Cancelled);
+        }
+        let tail = sanitizer.finish();
+        if !tail.is_empty() {
+            on_delta(tail);
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(StreamError::Cancelled);
+        }
+        Ok(StreamCompletion::default())
+    }
+
+    fn open_stream(&self, url: &HttpUrl) -> Result<TcpStream, StreamError> {
+        let addresses = (url.host.as_str(), url.port)
+            .to_socket_addrs()
+            .map_err(|error| {
+                StreamError::Failed(provider_error(format!(
+                    "Could not resolve {} host '{}': {}",
+                    self.provider_name, url.host, error
+                )))
+            })?;
+        let mut last_error = None;
+        let mut stream = None;
+        for address in addresses {
+            match TcpStream::connect_timeout(&address, self.timeout) {
+                Ok(connected) => {
+                    stream = Some(connected);
+                    break;
+                }
+                Err(error) => last_error = Some(error),
+            }
+        }
+        let stream = stream.ok_or_else(|| {
+            let detail = last_error
+                .map(|error| error.to_string())
+                .unwrap_or_else(|| "no addresses resolved".to_owned());
+            StreamError::Failed(provider_error(format!(
+                "Could not connect to {} at {}. Is the server running? ({})",
+                self.provider_name, self.base_url, detail
+            )))
+        })?;
+        stream
+            .set_read_timeout(Some(stream_read_timeout(self.timeout)))
+            .map_err(|error| StreamError::Failed(self.io_error("timeout configuration", error)))?;
+        stream
+            .set_write_timeout(Some(self.timeout))
+            .map_err(|error| StreamError::Failed(self.io_error("timeout configuration", error)))?;
+        Ok(stream)
     }
 
     fn send_request(
@@ -421,10 +932,24 @@ impl ChatProvider for OpenAiCompatProvider {
                 self.provider_name
             )));
         }
-        let request = build_request_json(&messages, self.model.as_deref(), self.thinking);
+        let request = build_request_json_with_reasoning_effort(
+            &messages,
+            self.model.as_deref(),
+            self.thinking,
+            self.effective_reasoning_effort(),
+        );
         let response = self.send_request("POST", Endpoint::ChatCompletions, Some(&request))?;
         let content = parse_response(&response)?;
         Ok(strip_thought_blocks(&content))
+    }
+
+    fn chat_stream(
+        &mut self,
+        messages: Vec<Message>,
+        on_delta: &mut dyn FnMut(String),
+        cancel: Arc<AtomicBool>,
+    ) -> Result<StreamCompletion, ChatError> {
+        OpenAiCompatProvider::chat_stream(self, messages, on_delta, cancel)
     }
 }
 
@@ -448,6 +973,57 @@ pub fn build_request_json(
     model: Option<&str>,
     thinking: bool,
 ) -> String {
+    build_request_json_with_stream(
+        messages,
+        model,
+        thinking,
+        false,
+        ReasoningEffort::Default,
+    )
+}
+
+/// Build a non-streaming request with an explicit reasoning-effort selection.
+pub fn build_request_json_with_reasoning_effort(
+    messages: &[Message],
+    model: Option<&str>,
+    thinking: bool,
+    reasoning_effort: ReasoningEffort,
+) -> String {
+    build_request_json_with_stream(messages, model, thinking, false, reasoning_effort)
+}
+
+/// Build a request body that asks the compatible endpoint for SSE deltas.
+pub fn build_streaming_request_json(
+    messages: &[Message],
+    model: Option<&str>,
+    thinking: bool,
+) -> String {
+    build_request_json_with_stream(
+        messages,
+        model,
+        thinking,
+        true,
+        ReasoningEffort::Default,
+    )
+}
+
+/// Build a streaming request with an explicit reasoning-effort selection.
+pub fn build_streaming_request_json_with_reasoning_effort(
+    messages: &[Message],
+    model: Option<&str>,
+    thinking: bool,
+    reasoning_effort: ReasoningEffort,
+) -> String {
+    build_request_json_with_stream(messages, model, thinking, true, reasoning_effort)
+}
+
+fn build_request_json_with_stream(
+    messages: &[Message],
+    model: Option<&str>,
+    thinking: bool,
+    stream: bool,
+    reasoning_effort: ReasoningEffort,
+) -> String {
     let prepared = prepare_messages(messages, thinking);
     let mut output = String::from("{\"messages\":[");
     for (index, message) in prepared.iter().enumerate() {
@@ -460,10 +1036,18 @@ pub fn build_request_json(
         output.push_str(&json_string(&message.content));
         output.push('}');
     }
-    output.push_str("],\"stream\":false");
+    output.push_str(if stream {
+        "],\"stream\":true"
+    } else {
+        "],\"stream\":false"
+    });
     if let Some(model) = model.map(str::trim).filter(|value| !value.is_empty()) {
         output.push_str(",\"model\":");
         output.push_str(&json_string(model));
+    }
+    if let Some(effort) = reasoning_effort.value() {
+        output.push_str(",\"reasoning_effort\":");
+        output.push_str(&json_string(effort));
     }
     output.push('}');
     output
@@ -523,26 +1107,36 @@ pub fn strip_thought_blocks(input: &str) -> String {
 fn next_thought_block(input: &str) -> Option<(usize, usize)> {
     let lower = input.to_ascii_lowercase();
     let tag_start = lower.find("<think>");
+    let marker_start = lower.find("<|think|>");
     let channel_start = find_channel_thought_start(&lower);
-    let (start, is_tag) = match (tag_start, channel_start) {
-        (Some(tag), Some(channel)) if tag <= channel => (tag, true),
-        (Some(_), Some(channel)) => (channel, false),
-        (Some(tag), None) => (tag, true),
-        (None, Some(channel)) => (channel, false),
-        (None, None) => return None,
-    };
+    let (start, kind) = [
+        tag_start.map(|position| (position, "tag")),
+        marker_start.map(|position| (position, "marker")),
+        channel_start.map(|position| (position, "channel")),
+    ]
+    .into_iter()
+    .flatten()
+    .min_by_key(|candidate| candidate.0)?;
 
-    if is_tag {
-        let content_start = start + "<think>".len();
-        let end = lower[content_start..]
-            .find("</think>")
-            .map(|position| content_start + position + "</think>".len())
-            .unwrap_or(input.len());
-        Some((start, end))
-    } else {
-        let end = find_channel_end(&lower, start + "<|channel".len())
-            .unwrap_or(input.len());
-        Some((start, end))
+    match kind {
+        "tag" => {
+            let content_start = start + "<think>".len();
+            let end = lower[content_start..]
+                .find("</think>")
+                .map(|position| content_start + position + "</think>".len())
+                .unwrap_or(input.len());
+            Some((start, end))
+        }
+        "marker" => {
+            let content_start = start + "<|think|>".len();
+            let end = find_channel_end(&lower, content_start).unwrap_or(input.len());
+            Some((start, end))
+        }
+        _ => {
+            let end = find_channel_end(&lower, start + "<|channel".len())
+                .unwrap_or(input.len());
+            Some((start, end))
+        }
     }
 }
 
@@ -1388,6 +1982,772 @@ fn provider_error(message: impl Into<String>) -> ChatError {
     ChatError::Provider(message.into())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResponseContentType {
+    Json,
+    EventStream,
+    Other,
+}
+
+struct StreamHead {
+    response: ResponseHead,
+    content_type: ResponseContentType,
+}
+
+fn parse_stream_head(bytes: &[u8], provider_name: &str) -> Result<StreamHead, ChatError> {
+    let response = parse_response_head(bytes, provider_name)?;
+    let text = std::str::from_utf8(bytes).map_err(|_| {
+        provider_error(format!("{} returned non-UTF-8 HTTP headers", provider_name))
+    })?;
+    let mut content_type = ResponseContentType::Other;
+    for line in text.split("\r\n").skip(1) {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-type") {
+                let value = value.trim().to_ascii_lowercase();
+                content_type = if value.starts_with("application/json") {
+                    ResponseContentType::Json
+                } else if value.starts_with("text/event-stream") {
+                    ResponseContentType::EventStream
+                } else {
+                    ResponseContentType::Other
+                };
+            }
+        }
+    }
+    Ok(StreamHead {
+        response,
+        content_type,
+    })
+}
+
+#[derive(Debug)]
+enum StreamError {
+    Cancelled,
+    Failed(ChatError),
+}
+
+impl From<ChatError> for StreamError {
+    fn from(error: ChatError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+fn stream_read_timeout(timeout: Duration) -> Duration {
+    timeout
+        .min(Duration::from_millis(100))
+        .max(Duration::from_millis(1))
+}
+
+/// Raw socket buffer with a total deadline and cooperative cancellation.
+struct StreamingReader<'a> {
+    stream: &'a mut TcpStream,
+    buffer: Vec<u8>,
+    eof: bool,
+    provider_name: String,
+    timeout: Duration,
+    started: Instant,
+    cancel: Arc<AtomicBool>,
+}
+
+impl<'a> StreamingReader<'a> {
+    fn new(
+        stream: &'a mut TcpStream,
+        provider_name: &str,
+        timeout: Duration,
+        started: Instant,
+        cancel: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            stream,
+            buffer: Vec::new(),
+            eof: false,
+            provider_name: provider_name.to_owned(),
+            timeout,
+            started,
+            cancel,
+        }
+    }
+
+    fn check_cancel(&self) -> Result<(), StreamError> {
+        if self.cancel.load(Ordering::Relaxed) {
+            Err(StreamError::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn read_more(&mut self) -> Result<usize, StreamError> {
+        loop {
+            self.check_cancel()?;
+            if self.started.elapsed() >= self.timeout {
+                return Err(StreamError::Failed(provider_error(format!(
+                    "{} read timed out. Check that the server is running and try again.",
+                    self.provider_name
+                ))));
+            }
+            let mut chunk = [0u8; 4096];
+            match self.stream.read(&mut chunk) {
+                Ok(0) => {
+                    self.eof = true;
+                    return Ok(0);
+                }
+                Ok(count) => {
+                    self.buffer.extend_from_slice(&chunk[..count]);
+                    return Ok(count);
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => {
+                    return Err(StreamError::Failed(provider_error(format!(
+                        "{} read failed: {}",
+                        self.provider_name, error
+                    ))));
+                }
+            }
+        }
+    }
+
+    fn read_until(&mut self, delimiter: &[u8], max_bytes: usize) -> Result<Vec<u8>, StreamError> {
+        loop {
+            self.check_cancel()?;
+            if let Some(position) = find_bytes(&self.buffer, delimiter) {
+                let end = position + delimiter.len();
+                if end > max_bytes {
+                    return Err(StreamError::Failed(provider_error(format!(
+                        "{} HTTP headers were too large",
+                        self.provider_name
+                    ))));
+                }
+                return Ok(self.buffer.drain(..end).collect());
+            }
+            if self.buffer.len() > max_bytes {
+                return Err(StreamError::Failed(provider_error(format!(
+                    "{} HTTP headers were too large",
+                    self.provider_name
+                ))));
+            }
+            if self.eof {
+                return Err(StreamError::Failed(provider_error(format!(
+                    "{} returned an incomplete HTTP response",
+                    self.provider_name
+                ))));
+            }
+            self.read_more()?;
+        }
+    }
+
+    fn read_crlf_line(&mut self) -> Result<Vec<u8>, StreamError> {
+        loop {
+            self.check_cancel()?;
+            if let Some(position) = self.buffer.iter().position(|byte| *byte == b'\n') {
+                if position == 0 || self.buffer[position - 1] != b'\r' {
+                    return Err(StreamError::Failed(provider_error(format!(
+                        "{} returned a malformed chunk header",
+                        self.provider_name
+                    ))));
+                }
+                let line = self.buffer[..position - 1].to_vec();
+                self.buffer.drain(..=position);
+                return Ok(line);
+            }
+            if self.eof {
+                return Err(StreamError::Failed(provider_error(format!(
+                    "{} returned an incomplete chunked response",
+                    self.provider_name
+                ))));
+            }
+            self.read_more()?;
+        }
+    }
+
+    fn read_exact_raw(&mut self, length: usize) -> Result<Vec<u8>, StreamError> {
+        while self.buffer.len() < length {
+            self.check_cancel()?;
+            if self.eof {
+                return Err(StreamError::Failed(provider_error(format!(
+                    "{} returned a truncated chunked response",
+                    self.provider_name
+                ))));
+            }
+            self.read_more()?;
+        }
+        Ok(self.buffer.drain(..length).collect())
+    }
+
+    fn take_buffered(&mut self, maximum: usize) -> Vec<u8> {
+        let count = maximum.min(self.buffer.len());
+        self.buffer.drain(..count).collect()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChunkState {
+    Size,
+    Data,
+    Terminator,
+    Done,
+}
+
+/// Converts HTTP framing to a byte stream without splitting UTF-8 at chunk edges.
+struct DecodedBodyReader<'a> {
+    raw: StreamingReader<'a>,
+    head: ResponseHead,
+    decoded: Vec<u8>,
+    finished: bool,
+    chunk_state: ChunkState,
+    chunk_remaining: usize,
+    raw_remaining: Option<usize>,
+    received: usize,
+}
+
+impl<'a> DecodedBodyReader<'a> {
+    fn new(raw: StreamingReader<'a>, head: ResponseHead) -> Self {
+        let raw_remaining = if head.chunked {
+            None
+        } else {
+            head.content_length
+        };
+        let finished = matches!(raw_remaining, Some(0));
+        Self {
+            raw,
+            head,
+            decoded: Vec::new(),
+            finished,
+            chunk_state: ChunkState::Size,
+            chunk_remaining: 0,
+            raw_remaining,
+            received: 0,
+        }
+    }
+
+    fn append_decoded(&mut self, bytes: &[u8]) -> Result<(), StreamError> {
+        self.received = self.received.saturating_add(bytes.len());
+        if self.received > MAX_RESPONSE_BYTES {
+            return Err(StreamError::Failed(provider_error(format!(
+                "{} response was too large",
+                self.raw.provider_name
+            ))));
+        }
+        self.decoded.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn fill(&mut self) -> Result<bool, StreamError> {
+        self.raw.check_cancel()?;
+        if self.finished {
+            return Ok(false);
+        }
+        if self.head.chunked {
+            self.fill_chunked()
+        } else {
+            self.fill_raw()
+        }
+    }
+
+    fn fill_raw(&mut self) -> Result<bool, StreamError> {
+        loop {
+            if self.finished {
+                return Ok(false);
+            }
+            if let Some(remaining) = self.raw_remaining {
+                if remaining > MAX_RESPONSE_BYTES {
+                    return Err(StreamError::Failed(provider_error(format!(
+                        "{} response was too large",
+                        self.raw.provider_name
+                    ))));
+                }
+                if remaining == 0 {
+                    self.finished = true;
+                    return Ok(false);
+                }
+            }
+            if !self.raw.buffer.is_empty() {
+                let count = self
+                    .raw_remaining
+                    .map(|remaining| remaining.min(self.raw.buffer.len()))
+                    .unwrap_or(self.raw.buffer.len());
+                let bytes = self.raw.take_buffered(count);
+                if let Some(remaining) = self.raw_remaining.as_mut() {
+                    *remaining = remaining.saturating_sub(count);
+                    if *remaining == 0 {
+                        self.finished = true;
+                    }
+                }
+                self.append_decoded(&bytes)?;
+                return Ok(true);
+            }
+            if self.raw.eof {
+                if self.raw_remaining.unwrap_or(0) > 0 {
+                    return Err(StreamError::Failed(provider_error(format!(
+                        "{} returned a truncated response",
+                        self.raw.provider_name
+                    ))));
+                }
+                self.finished = true;
+                return Ok(false);
+            }
+            self.raw.read_more()?;
+        }
+    }
+
+    fn fill_chunked(&mut self) -> Result<bool, StreamError> {
+        loop {
+            match self.chunk_state {
+                ChunkState::Size => {
+                    let line = self.raw.read_crlf_line()?;
+                    let line = std::str::from_utf8(&line).map_err(|_| {
+                        StreamError::Failed(provider_error(format!(
+                            "{} returned invalid chunk headers",
+                            self.raw.provider_name
+                        )))
+                    })?;
+                    let size_text = line.split(';').next().unwrap_or_default().trim();
+                    let size = usize::from_str_radix(size_text, 16).map_err(|_| {
+                        StreamError::Failed(provider_error(format!(
+                            "{} returned an invalid chunk size",
+                            self.raw.provider_name
+                        )))
+                    })?;
+                    if size > MAX_RESPONSE_BYTES {
+                        return Err(StreamError::Failed(provider_error(format!(
+                            "{} chunk was too large",
+                            self.raw.provider_name
+                        ))));
+                    }
+                    if size == 0 {
+                        self.chunk_state = ChunkState::Done;
+                        self.finished = true;
+                        return Ok(false);
+                    }
+                    self.chunk_remaining = size;
+                    self.chunk_state = ChunkState::Data;
+                }
+                ChunkState::Data => {
+                    if self.chunk_remaining == 0 {
+                        self.chunk_state = ChunkState::Terminator;
+                        continue;
+                    }
+                    if self.raw.buffer.is_empty() {
+                        if self.raw.eof {
+                            return Err(StreamError::Failed(provider_error(format!(
+                                "{} returned an incomplete chunk",
+                                self.raw.provider_name
+                            ))));
+                        }
+                        self.raw.read_more()?;
+                        continue;
+                    }
+                    let count = self.chunk_remaining.min(self.raw.buffer.len());
+                    let bytes = self.raw.take_buffered(count);
+                    self.chunk_remaining -= count;
+                    self.append_decoded(&bytes)?;
+                    if self.chunk_remaining == 0 {
+                        self.chunk_state = ChunkState::Terminator;
+                    }
+                    return Ok(true);
+                }
+                ChunkState::Terminator => {
+                    let terminator = self.raw.read_exact_raw(2)?;
+                    if terminator != b"\r\n" {
+                        return Err(StreamError::Failed(provider_error(format!(
+                            "{} returned malformed chunk data",
+                            self.raw.provider_name
+                        ))));
+                    }
+                    self.chunk_state = ChunkState::Size;
+                }
+                ChunkState::Done => {
+                    self.finished = true;
+                    return Ok(false);
+                }
+            }
+        }
+    }
+
+    fn read_line(&mut self) -> Result<Option<Vec<u8>>, StreamError> {
+        loop {
+            self.raw.check_cancel()?;
+            if let Some(position) = self.decoded.iter().position(|byte| *byte == b'\n') {
+                let mut line: Vec<u8> = self.decoded.drain(..=position).collect();
+                line.pop();
+                if line.last() == Some(&b'\r') {
+                    line.pop();
+                }
+                return Ok(Some(line));
+            }
+            if self.finished {
+                if self.decoded.is_empty() {
+                    return Ok(None);
+                }
+                return Ok(Some(std::mem::take(&mut self.decoded)));
+            }
+            self.fill()?;
+        }
+    }
+
+    fn read_to_end(&mut self) -> Result<Vec<u8>, StreamError> {
+        while !self.finished {
+            self.fill()?;
+        }
+        Ok(std::mem::take(&mut self.decoded))
+    }
+}
+
+fn http_status_error(provider_name: &str, head: ResponseHead, body: &[u8]) -> ChatError {
+    let detail = String::from_utf8_lossy(body);
+    let detail = detail.trim();
+    let mut snippet: String = detail.chars().take(240).collect();
+    if detail.chars().count() > 240 {
+        snippet.push('…');
+    }
+    if snippet.is_empty() {
+        provider_error(format!("{} returned HTTP {}", provider_name, head.status))
+    } else {
+        provider_error(format!(
+            "{} returned HTTP {}: {}",
+            provider_name, head.status, snippet
+        ))
+    }
+}
+
+const OPENING_THINK_TAGS: &[&str] = &[
+    "<think>",
+    "<|think|>",
+    "<|channel|>thought",
+    "<|channel>thought",
+    "<|channel|>analysis",
+    "<|channel>analysis",
+    "<|channel|>reasoning",
+    "<|channel>reasoning",
+];
+const TAG_THINK_CLOSE: &[&str] = &["</think>"];
+const MARKER_THINK_CLOSE: &[&str] = &["<|end|>", "<|end>", "<|end_of_text|>"];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ThoughtKind {
+    Tag,
+    Marker,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SanitizeMode {
+    Visible,
+    Thinking(ThoughtKind),
+}
+
+/// Stateful filter that holds only tag-prefix suffixes between deltas.
+pub struct StreamingSanitizer {
+    thinking_enabled: bool,
+    mode: SanitizeMode,
+    buffer: String,
+}
+
+impl StreamingSanitizer {
+    pub fn new(thinking_enabled: bool) -> Self {
+        Self {
+            thinking_enabled,
+            mode: SanitizeMode::Visible,
+            buffer: String::new(),
+        }
+    }
+
+    /// Return visible text from one delta. Empty output means more context is needed.
+    pub fn push(&mut self, chunk: &str) -> String {
+        if self.thinking_enabled {
+            return chunk.to_owned();
+        }
+        self.buffer.push_str(chunk);
+        let mut output = String::new();
+        loop {
+            match self.mode {
+                SanitizeMode::Visible => {
+                    if let Some((start, tag_length, kind)) = find_opening_tag(&self.buffer) {
+                        output.push_str(&self.buffer[..start]);
+                        self.buffer.drain(..start + tag_length);
+                        self.mode = SanitizeMode::Thinking(kind);
+                        continue;
+                    }
+                    let hold = ambiguous_suffix_len(&self.buffer, OPENING_THINK_TAGS);
+                    let emit = self.buffer.len() - hold;
+                    output.push_str(&self.buffer[..emit]);
+                    self.buffer.drain(..emit);
+                    break;
+                }
+                SanitizeMode::Thinking(kind) => {
+                    if let Some((start, tag_length)) = find_closing_tag(&self.buffer, kind) {
+                        self.buffer.drain(..start + tag_length);
+                        self.mode = SanitizeMode::Visible;
+                        continue;
+                    }
+                    let hold = ambiguous_suffix_len(&self.buffer, closing_tags(kind));
+                    let discard = self.buffer.len() - hold;
+                    self.buffer.drain(..discard);
+                    break;
+                }
+            }
+        }
+        output
+    }
+
+    /// Flush a normal non-tag tail; an unclosed thought block stays hidden.
+    pub fn finish(mut self) -> String {
+        if self.thinking_enabled {
+            return String::new();
+        }
+        match self.mode {
+            SanitizeMode::Visible => std::mem::take(&mut self.buffer),
+            SanitizeMode::Thinking(_) => String::new(),
+        }
+    }
+}
+
+fn opening_kind(tag: &str) -> ThoughtKind {
+    if tag == "<think>" {
+        ThoughtKind::Tag
+    } else {
+        ThoughtKind::Marker
+    }
+}
+
+fn closing_tags(kind: ThoughtKind) -> &'static [&'static str] {
+    match kind {
+        ThoughtKind::Tag => TAG_THINK_CLOSE,
+        ThoughtKind::Marker => MARKER_THINK_CLOSE,
+    }
+}
+
+fn find_opening_tag(input: &str) -> Option<(usize, usize, ThoughtKind)> {
+    let lower = input.to_ascii_lowercase();
+    let mut best: Option<(usize, usize, ThoughtKind)> = None;
+    for tag in OPENING_THINK_TAGS {
+        if let Some(position) = lower.find(tag) {
+            if best
+                .map(|(best_position, _, _)| position < best_position)
+                .unwrap_or(true)
+            {
+                best = Some((position, tag.len(), opening_kind(tag)));
+            }
+        }
+    }
+    best
+}
+
+fn find_closing_tag(input: &str, kind: ThoughtKind) -> Option<(usize, usize)> {
+    let lower = input.to_ascii_lowercase();
+    let mut best: Option<(usize, usize)> = None;
+    for tag in closing_tags(kind) {
+        if let Some(position) = lower.find(tag) {
+            if best
+                .map(|(best_position, _)| position < best_position)
+                .unwrap_or(true)
+            {
+                best = Some((position, tag.len()));
+            }
+        }
+    }
+    best
+}
+
+fn ambiguous_suffix_len(input: &str, tags: &[&str]) -> usize {
+    let max_tag_length = tags.iter().map(|tag| tag.len()).max().unwrap_or(0);
+    let max_length = input.len().min(max_tag_length.saturating_sub(1));
+    for length in (1..=max_length).rev() {
+        let start = input.len() - length;
+        if !input.is_char_boundary(start) {
+            continue;
+        }
+        let suffix = &input[start..];
+        if tags.iter().any(|tag| {
+            tag.len() >= length
+                && tag.as_bytes()[..length].eq_ignore_ascii_case(suffix.as_bytes())
+        }) {
+            return length;
+        }
+    }
+    0
+}
+
+enum StreamEvent {
+    Delta(Option<String>),
+    Error(String),
+}
+
+fn parse_stream_event(data: &str, provider_name: &str) -> Result<StreamEvent, ChatError> {
+    let mut parser = JsonParser::new(data);
+    parser.skip_whitespace();
+    let event = parser.parse_stream_event_object().map_err(|error| {
+        provider_error(format!("{} streaming event: {}", provider_name, error))
+    })?;
+    parser.finish().map_err(|error| {
+        provider_error(format!("{} streaming event: {}", provider_name, error))
+    })?;
+    Ok(event)
+}
+
+impl<'a> JsonParser<'a> {
+    fn parse_stream_event_object(&mut self) -> Result<StreamEvent, String> {
+        self.expect(b'{')?;
+        self.skip_whitespace();
+        let mut delta = None;
+        let mut error = None;
+        if !self.consume(b'}') {
+            loop {
+                self.skip_whitespace();
+                let key = self.parse_string()?;
+                self.skip_whitespace();
+                self.expect(b':')?;
+                self.skip_whitespace();
+                match key.as_str() {
+                    "choices" if delta.is_none() && error.is_none() => {
+                        delta = self.parse_delta_choices()?;
+                    }
+                    "error" => {
+                        error = Some(self.parse_error_value()?);
+                    }
+                    _ => self.skip_value()?,
+                }
+                self.skip_whitespace();
+                if self.consume(b',') {
+                    continue;
+                }
+                self.expect(b'}')?;
+                break;
+            }
+        }
+        if let Some(error) = error {
+            return Ok(StreamEvent::Error(error));
+        }
+        Ok(StreamEvent::Delta(delta))
+    }
+
+    fn parse_delta_choices(&mut self) -> Result<Option<String>, String> {
+        self.expect(b'[')?;
+        self.skip_whitespace();
+        let mut content = None;
+        let mut choice_index = 0usize;
+        if self.consume(b']') {
+            return Ok(content);
+        }
+        loop {
+            self.skip_whitespace();
+            let choice = self.parse_delta_choice()?;
+            if choice_index == 0 && content.is_none() {
+                content = choice;
+            }
+            choice_index += 1;
+            self.skip_whitespace();
+            if self.consume(b',') {
+                continue;
+            }
+            self.expect(b']')?;
+            break;
+        }
+        Ok(content)
+    }
+
+    fn parse_delta_choice(&mut self) -> Result<Option<String>, String> {
+        self.expect(b'{')?;
+        self.skip_whitespace();
+        let mut content = None;
+        if !self.consume(b'}') {
+            loop {
+                self.skip_whitespace();
+                let key = self.parse_string()?;
+                self.skip_whitespace();
+                self.expect(b':')?;
+                self.skip_whitespace();
+                if key == "delta" {
+                    content = self.parse_delta_object()?;
+                } else {
+                    self.skip_value()?;
+                }
+                self.skip_whitespace();
+                if self.consume(b',') {
+                    continue;
+                }
+                self.expect(b'}')?;
+                break;
+            }
+        }
+        Ok(content)
+    }
+
+    fn parse_delta_object(&mut self) -> Result<Option<String>, String> {
+        self.expect(b'{')?;
+        self.skip_whitespace();
+        let mut content = None;
+        if !self.consume(b'}') {
+            loop {
+                self.skip_whitespace();
+                let key = self.parse_string()?;
+                self.skip_whitespace();
+                self.expect(b':')?;
+                self.skip_whitespace();
+                if key == "content" {
+                    if self.peek() == Some(b'n') {
+                        self.consume_literal(b"null")?;
+                        content = None;
+                    } else if self.peek() == Some(b'"') {
+                        content = Some(self.parse_string()?);
+                    } else {
+                        self.skip_value()?;
+                        content = None;
+                    }
+                } else {
+                    self.skip_value()?;
+                }
+                self.skip_whitespace();
+                if self.consume(b',') {
+                    continue;
+                }
+                self.expect(b'}')?;
+                break;
+            }
+        }
+        Ok(content)
+    }
+
+    fn parse_error_value(&mut self) -> Result<String, String> {
+        if self.peek() == Some(b'"') {
+            return self.parse_string();
+        }
+        if self.peek() == Some(b'{') {
+            self.expect(b'{')?;
+            self.skip_whitespace();
+            let mut message = None;
+            if !self.consume(b'}') {
+                loop {
+                    self.skip_whitespace();
+                    let key = self.parse_string()?;
+                    self.skip_whitespace();
+                    self.expect(b':')?;
+                    self.skip_whitespace();
+                    if key == "message" && self.peek() == Some(b'"') {
+                        message = Some(self.parse_string()?);
+                    } else {
+                        self.skip_value()?;
+                    }
+                    self.skip_whitespace();
+                    if self.consume(b',') {
+                        continue;
+                    }
+                    self.expect(b'}')?;
+                    break;
+                }
+            }
+            return Ok(message.unwrap_or_else(|| "Unknown provider error".to_owned()));
+        }
+        self.skip_value()?;
+        Ok("Provider returned an error".to_owned())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1419,6 +2779,57 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_effort_json_serialization_matches_contract() {
+        let messages = vec![Message::user("Hello")];
+        let cases = [
+            (ReasoningEffort::Default, None),
+            (ReasoningEffort::Low, Some("low")),
+            (ReasoningEffort::Medium, Some("medium")),
+            (ReasoningEffort::High, Some("high")),
+            (ReasoningEffort::ExtraHigh, Some("xhigh")),
+            (ReasoningEffort::Max, Some("max")),
+        ];
+        for (effort, expected) in cases {
+            let json = build_request_json_with_reasoning_effort(
+                &messages,
+                None,
+                true,
+                effort,
+            );
+            match expected {
+                Some(value) => assert!(json.contains(&format!(
+                    "\"reasoning_effort\":\"{value}\""
+                ))),
+                None => assert!(!json.contains("reasoning_effort")),
+            }
+        }
+
+        let provider = OpenAiCompatProvider::new("http://localhost:1234/v1", None, false)
+            .with_reasoning_effort(ReasoningEffort::Low);
+        assert_eq!(provider.effective_reasoning_effort(), ReasoningEffort::Default);
+    }
+
+    #[test]
+    fn compatibility_status_mapping_covers_all_badges() {
+        assert_eq!(
+            compatibility_status_for_probe(None),
+            CompatibilityStatus::Untested
+        );
+        assert_eq!(
+            compatibility_status_for_probe(Some(Ok(true))),
+            CompatibilityStatus::Supported
+        );
+        assert_eq!(
+            compatibility_status_for_probe(Some(Ok(false))),
+            CompatibilityStatus::PartialIgnored
+        );
+        assert_eq!(
+            compatibility_status_for_probe(Some(Err("probe failed".to_owned()))),
+            CompatibilityStatus::Unsupported
+        );
+    }
+
+    #[test]
     fn response_parser_extracts_and_unescapes_content() {
         let body = r#"{ "id": "local", "choices": [ { "index": 0, "message": { "role": "assistant", "content": "Hello \u263A\n\"world\"" } } ] }"#;
 
@@ -1447,6 +2858,10 @@ mod tests {
         assert_eq!(
             strip_thought_blocks("<|channel>thought secret<|end|>Visible"),
             "Visible"
+        );
+        assert_eq!(
+            strip_thought_blocks("Hello <|think|>secret<|end|> world"),
+            "Hello  world"
         );
     }
 
@@ -1505,6 +2920,7 @@ mod tests {
             model: "demo".to_owned(),
             api_key: secret.to_owned(),
             thinking: false,
+            reasoning_effort: ReasoningEffort::Default,
         };
         let provider = OpenAiCompatProvider::from_config(&config);
         assert!(!format!("{config:?}").contains(secret));
@@ -1588,5 +3004,240 @@ mod tests {
 
         let req = server.join().unwrap();
         assert!(!req.to_ascii_lowercase().contains("authorization:"));
+    }
+
+    fn spawn_stream_server(parts: Vec<Vec<u8>>) -> (String, thread::JoinHandle<Vec<u8>>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 4096];
+            let count = stream.read(&mut buffer).unwrap();
+            request.extend_from_slice(&buffer[..count]);
+            for part in parts {
+                if stream.write_all(&part).is_err() {
+                    break;
+                }
+                let _ = stream.flush();
+                thread::sleep(Duration::from_millis(2));
+            }
+            request
+        });
+        (format!("http://{}/v1", address), server)
+    }
+
+    fn byte_parts(bytes: &[u8], size: usize) -> Vec<Vec<u8>> {
+        bytes.chunks(size).map(|part| part.to_vec()).collect()
+    }
+
+    fn response_with_length(content_type: &str, body: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            content_type,
+            body.len(),
+            body
+        )
+        .into_bytes()
+    }
+
+    fn chunked_response_parts(content_type: &str, body_parts: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+        let mut parts = vec![format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            content_type
+        )
+        .into_bytes()];
+        for body in body_parts {
+            let mut frame = format!("{:X};ext=test\r\n", body.len()).into_bytes();
+            frame.extend_from_slice(&body);
+            frame.extend_from_slice(b"\r\n");
+            parts.push(frame);
+        }
+        parts.push(b"0\r\n\r\n".to_vec());
+        parts
+    }
+
+    #[test]
+    fn sse_streaming_emits_delta_content_and_stops_at_done() {
+        let whitespace_event = parse_stream_event(
+            r#"{"choices":[ {"delta":{"content":"first"}}, {"delta":{"content":"ignored"}} ]}"#,
+            "Test",
+        )
+        .unwrap();
+        assert!(matches!(
+            whitespace_event,
+            StreamEvent::Delta(Some(content)) if content == "first"
+        ));
+        let error_event = parse_stream_event(r#"{"error":{"message":"bad"}}"#, "Test").unwrap();
+        assert!(matches!(
+            error_event,
+            StreamEvent::Error(message) if message == "bad"
+        ));
+
+        let body = concat!(
+            ": comment\n",
+            "event: message\n",
+            "data:\n\n",
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let response = response_with_length("text/event-stream", body);
+        let (url, server) = spawn_stream_server(byte_parts(&response, 11));
+        let mut provider = OpenAiCompatProvider::new(url, None, false)
+            .with_timeout(Duration::from_secs(5));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut chunks = Vec::new();
+
+        let completion = provider
+            .chat_stream(
+                vec![Message::user("hello")],
+                &mut |text| chunks.push(text),
+                cancel,
+            )
+            .unwrap();
+
+        assert!(!completion.cancelled);
+        assert_eq!(chunks.concat(), "Hello world");
+        let request = server.join().unwrap();
+        let request = String::from_utf8_lossy(&request);
+        assert!(request.contains("\"stream\":true"));
+    }
+
+    #[test]
+    fn chunked_sse_preserves_utf8_across_chunk_boundaries() {
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"A☺B\"}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let bytes = body.as_bytes();
+        let unicode = body.find('☺').unwrap();
+        let body_parts = vec![
+            bytes[..10].to_vec(),
+            bytes[10..unicode + 1].to_vec(),
+            bytes[unicode + 1..unicode + 2].to_vec(),
+            bytes[unicode + 2..].to_vec(),
+        ];
+        let (url, server) = spawn_stream_server(chunked_response_parts(
+            "text/event-stream; charset=utf-8",
+            body_parts,
+        ));
+        let mut provider = OpenAiCompatProvider::new(url, None, false)
+            .with_timeout(Duration::from_secs(5));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut chunks = Vec::new();
+
+        provider
+            .chat_stream(
+                vec![Message::user("hello")],
+                &mut |text| chunks.push(text),
+                cancel,
+            )
+            .unwrap();
+
+        assert_eq!(chunks.concat(), "A☺B");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn streaming_sanitizer_filters_split_think_blocks_when_disabled() {
+        let chunks = [
+            "Hello <th",
+            "ink>secret</th",
+            "ink> world",
+            "<|thin",
+            "k|>hidden<|end",
+            "|>",
+            " tail",
+            " <",
+        ];
+        let mut sanitizer = StreamingSanitizer::new(false);
+        let mut output = String::new();
+        for chunk in chunks {
+            output.push_str(&sanitizer.push(chunk));
+        }
+        output.push_str(&sanitizer.finish());
+
+        assert_eq!(output, "Hello  world tail <");
+    }
+
+    #[test]
+    fn streaming_sanitizer_preserves_tags_when_thinking_enabled() {
+        let mut sanitizer = StreamingSanitizer::new(true);
+        let input = "<think>visible</think><|think|>also visible";
+        assert_eq!(sanitizer.push(input), input);
+        assert_eq!(sanitizer.finish(), "");
+    }
+
+    #[test]
+    fn non_sse_json_fallback_emits_one_chunk() {
+        let body = r#"{"choices":[{"message":{"role":"assistant","content":"fallback"}}]}"#;
+        let response = response_with_length("application/json; charset=utf-8", body);
+        let (url, server) = spawn_stream_server(byte_parts(&response, 13));
+        let mut provider = OpenAiCompatProvider::new(url, None, false)
+            .with_timeout(Duration::from_secs(5));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut chunks = Vec::new();
+
+        provider
+            .chat_stream(
+                vec![Message::user("hello")],
+                &mut |text| chunks.push(text),
+                cancel,
+            )
+            .unwrap();
+
+        assert_eq!(chunks, vec!["fallback".to_owned()]);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn streaming_cancellation_is_cooperative() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"second\"}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let first_event_end = body.find("data: [DONE]").unwrap();
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buffer = [0u8; 4096];
+            let _ = stream.read(&mut buffer).unwrap();
+            stream
+                .write_all(format!("{}{}", header, &body[..first_event_end]).as_bytes())
+                .unwrap();
+            thread::sleep(Duration::from_millis(250));
+            let _ = stream.write_all(body[first_event_end..].as_bytes());
+        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_thread = {
+            let cancel = cancel.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(50));
+                cancel.store(true, Ordering::Relaxed);
+            })
+        };
+        let mut provider = OpenAiCompatProvider::new(format!("http://{}/v1", address), None, false)
+            .with_timeout(Duration::from_secs(5));
+        let mut chunks = Vec::new();
+
+        let completion = provider
+            .chat_stream(
+                vec![Message::user("hello")],
+                &mut |text| chunks.push(text),
+                cancel,
+            )
+            .unwrap();
+
+        assert!(completion.cancelled);
+        cancel_thread.join().unwrap();
+        server.join().unwrap();
     }
 }
