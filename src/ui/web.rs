@@ -3,12 +3,43 @@
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 
-use crate::core::chat::{ChatError, ChatProvider, ChatService};
+use crate::core::chat::{ChatError, ChatProvider, ChatService, Message};
 
 const HOST: &str = "127.0.0.1";
 const PORT: u16 = 8080;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 64 * 1024;
+const MAX_HISTORY_MESSAGES: usize = 12;
+
+#[derive(Default)]
+struct WebHistory {
+    messages: Vec<Message>,
+}
+
+impl WebHistory {
+    fn request_messages(&self, message: &str) -> Vec<Message> {
+        let mut messages = self.messages.clone();
+        messages.push(Message::user(message));
+        trim_history(&mut messages);
+        messages
+    }
+
+    fn record_exchange(&mut self, user: &str, assistant: &str) {
+        self.messages.push(Message::user(user));
+        self.messages.push(Message::assistant(assistant));
+        trim_history(&mut self.messages);
+    }
+
+    fn clear(&mut self) {
+        self.messages.clear();
+    }
+}
+
+fn trim_history(messages: &mut Vec<Message>) {
+    if messages.len() > MAX_HISTORY_MESSAGES {
+        messages.drain(..messages.len() - MAX_HISTORY_MESSAGES);
+    }
+}
 
 /// Serve the local single-page UI and chat API on 127.0.0.1:8080.
 pub fn run<P: ChatProvider>(
@@ -18,12 +49,13 @@ pub fn run<P: ChatProvider>(
 ) -> io::Result<()> {
     let listener = TcpListener::bind((HOST, PORT))?;
     let html = render_index_html(status_label, status_detail);
+    let mut history = WebHistory::default();
     println!("J.A.R.V.I.S. web UI: http://{}:{}", HOST, PORT);
     io::stdout().flush()?;
 
     for connection in listener.incoming() {
         let mut stream = connection?;
-        if let Err(error) = handle_connection(&mut stream, &mut service, &html) {
+        if let Err(error) = handle_connection(&mut stream, &mut service, &mut history, &html) {
             eprintln!("Request error: {}", error);
         }
     }
@@ -39,6 +71,7 @@ struct Request {
 fn handle_connection<P: ChatProvider>(
     stream: &mut TcpStream,
     service: &mut ChatService<P>,
+    history: &mut WebHistory,
     html: &str,
 ) -> io::Result<()> {
     let request = match read_request(stream) {
@@ -61,8 +94,9 @@ fn handle_connection<P: ChatProvider>(
 
     match (request.method.as_str(), path) {
         ("GET", "/") => write_response(stream, "200 OK", "text/html", html),
-        ("POST", "/api/chat") => handle_chat(&request.body, service, stream),
-        (_, "/") | (_, "/api/chat") => write_response(
+        ("POST", "/api/chat") => handle_chat(&request.body, service, history, stream),
+        ("POST", "/api/clear") => handle_clear(history, stream),
+        (_, "/") | (_, "/api/chat") | (_, "/api/clear") => write_response(
             stream,
             "405 Method Not Allowed",
             "text/plain",
@@ -72,33 +106,77 @@ fn handle_connection<P: ChatProvider>(
     }
 }
 
+struct ChatResponse {
+    status: &'static str,
+    body: String,
+}
+
 fn handle_chat<P: ChatProvider>(
     body: &str,
     service: &mut ChatService<P>,
+    history: &mut WebHistory,
     stream: &mut TcpStream,
 ) -> io::Result<()> {
+    let response = respond_chat(body, service, history);
+    write_response(stream, response.status, "application/json", &response.body)
+}
+
+fn respond_chat<P: ChatProvider>(
+    body: &str,
+    service: &mut ChatService<P>,
+    history: &mut WebHistory,
+) -> ChatResponse {
     let message = match parse_message(body) {
         Ok(message) => message,
         Err(error) => {
-            let response = format!("{{\"error\":{}}}", json_string(&error));
-            return write_response(stream, "400 Bad Request", "application/json", &response);
+            return ChatResponse {
+                status: "400 Bad Request",
+                body: format!("{{\"error\":{}}}", json_string(&error)),
+            };
         }
     };
 
-    match service.chat(&message) {
-        Ok(response) => {
-            let response = format!("{{\"response\":{}}}", json_string(&response));
-            write_response(stream, "200 OK", "application/json", &response)
-        }
-        Err(error) => {
-            let status = match &error {
-                ChatError::BlankMessage => "400 Bad Request",
-                _ => "500 Internal Server Error",
-            };
-            let response = format!("{{\"error\":{}}}", json_string(&error.to_string()));
-            write_response(stream, status, "application/json", &response)
-        }
+    if message.trim().is_empty() {
+        return match service.chat(&message) {
+            Ok(response) => ChatResponse {
+                status: "200 OK",
+                body: format!("{{\"response\":{}}}", json_string(&response)),
+            },
+            Err(error) => chat_error_response(&error),
+        };
     }
+
+    match service.chat_with_messages(history.request_messages(&message)) {
+        Ok(response) => {
+            history.record_exchange(&message, &response);
+            ChatResponse {
+                status: "200 OK",
+                body: format!("{{\"response\":{}}}", json_string(&response)),
+            }
+        }
+        Err(error) => chat_error_response(&error),
+    }
+}
+
+fn chat_error_response(error: &ChatError) -> ChatResponse {
+    let status = match error {
+        ChatError::BlankMessage => "400 Bad Request",
+        _ => "500 Internal Server Error",
+    };
+    ChatResponse {
+        status,
+        body: format!("{{\"error\":{}}}", json_string(&error.to_string())),
+    }
+}
+
+fn handle_clear(history: &mut WebHistory, stream: &mut TcpStream) -> io::Result<()> {
+    history.clear();
+    write_response(
+        stream,
+        "200 OK",
+        "application/json",
+        "{\"status\":\"cleared\"}",
+    )
 }
 
 fn read_request(stream: &mut TcpStream) -> io::Result<Request> {
@@ -618,13 +696,100 @@ form.addEventListener('submit', async event => {
   }
 });
 
-document.getElementById('clear-chat').addEventListener('click', () => {
-  messages.replaceChildren();
-  input.value = '';
-  addMessage('Chat cleared. Ready offline.', 'assistant');
+document.getElementById('clear-chat').addEventListener('click', async () => {
+  try {
+    const response = await fetch('/api/clear', { method: 'POST' });
+    if (!response.ok) throw new Error('Clear failed');
+    messages.replaceChildren();
+    input.value = '';
+    addMessage('Chat cleared. Ready offline.', 'assistant');
+  } catch (error) {
+    addMessage(error.message || 'Clear failed', 'assistant');
+  }
 });
 input.focus();
 </script>
 </body>
 </html>
 "##;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::cli::EchoProvider;
+
+    #[test]
+    fn web_history_passes_prior_turns_with_current_message() {
+        let mut history = WebHistory::default();
+        assert_eq!(
+            history.request_messages("first"),
+            vec![Message::user("first")]
+        );
+
+        history.record_exchange("first", "reply one");
+        assert_eq!(
+            history.request_messages("second"),
+            vec![
+                Message::user("first"),
+                Message::assistant("reply one"),
+                Message::user("second"),
+            ]
+        );
+    }
+
+    #[test]
+    fn web_history_caps_replayed_messages() {
+        let mut history = WebHistory::default();
+        for index in 0..10 {
+            history.record_exchange(&format!("u{index}"), &format!("a{index}"));
+        }
+        assert_eq!(history.messages.len(), MAX_HISTORY_MESSAGES);
+
+        let request = history.request_messages("latest");
+        assert_eq!(request.len(), MAX_HISTORY_MESSAGES);
+        assert_eq!(request.last(), Some(&Message::user("latest")));
+        assert!(request.contains(&Message::user("u9")));
+        assert!(!request.contains(&Message::user("u0")));
+    }
+
+    #[test]
+    fn web_history_clear_drops_prior_turns() {
+        let mut history = WebHistory::default();
+        history.record_exchange("old", "reply");
+        history.clear();
+        assert_eq!(
+            history.request_messages("fresh"),
+            vec![Message::user("fresh")]
+        );
+    }
+
+    #[test]
+    fn invalid_and_blank_requests_do_not_mutate_history() {
+        let mut service = ChatService::new(EchoProvider);
+        let mut history = WebHistory::default();
+        history.record_exchange("old", "reply");
+        let before = history.messages.clone();
+
+        for body in [
+            "",
+            "{}",
+            "{\"message\":\"   \"}",
+            "{\"message\":123}",
+            "{\"other\":\"value\"}",
+            "{\"message\":\"hi\"} trailing",
+        ] {
+            let response = respond_chat(body, &mut service, &mut history);
+            assert_eq!(response.status, "400 Bad Request", "body: {body:?}");
+            assert_eq!(history.messages, before, "body: {body:?}");
+        }
+
+        let response = respond_chat(
+            "{\"message\":\"second\"}",
+            &mut service,
+            &mut history,
+        );
+        assert_eq!(response.status, "200 OK");
+        assert_eq!(history.messages.len(), before.len() + 2);
+        assert!(history.messages.contains(&Message::user("second")));
+    }
+}
