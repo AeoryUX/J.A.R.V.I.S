@@ -8,6 +8,11 @@ use std::error::Error;
 use std::fmt;
 
 pub const DEFAULT_ENV: &str = "development";
+pub const DEFAULT_MAX_HISTORY_MESSAGES: usize = 12;
+pub const DEFAULT_MAX_CODING_HISTORY_MESSAGES: usize = 6;
+pub const MAX_CONFIGURED_HISTORY_MESSAGES: usize = 100;
+pub const ENV_MAX_HISTORY_MESSAGES: &str = "JARVIS_MAX_HISTORY_MESSAGES";
+pub const ENV_MAX_CODING_HISTORY_MESSAGES: &str = "JARVIS_MAX_CODING_HISTORY_MESSAGES";
 const REQUIRED_VARIABLES: [&str; 3] = [
     "JARVIS_API_KEY",
     "JARVIS_API_BASE_URL",
@@ -89,6 +94,46 @@ fn clean_value(mapping: &HashMap<String, String>, name: &str) -> String {
         .get(name)
         .map(|value| value.trim().to_owned())
         .unwrap_or_default()
+}
+
+/// Assistant history window shared by the desktop and web interfaces.
+pub fn max_history_messages() -> usize {
+    max_history_messages_from(&std::env::vars().collect())
+}
+
+/// Assistant history window resolved from an environment snapshot.
+pub fn max_history_messages_from(mapping: &HashMap<String, String>) -> usize {
+    configured_history_limit(
+        mapping,
+        ENV_MAX_HISTORY_MESSAGES,
+        DEFAULT_MAX_HISTORY_MESSAGES,
+    )
+}
+
+/// Coding history window used by the desktop interface.
+pub fn max_coding_history_messages() -> usize {
+    max_coding_history_messages_from(&std::env::vars().collect())
+}
+
+/// Coding history window resolved from an environment snapshot.
+pub fn max_coding_history_messages_from(mapping: &HashMap<String, String>) -> usize {
+    configured_history_limit(
+        mapping,
+        ENV_MAX_CODING_HISTORY_MESSAGES,
+        DEFAULT_MAX_CODING_HISTORY_MESSAGES,
+    )
+}
+
+fn configured_history_limit(
+    mapping: &HashMap<String, String>,
+    name: &str,
+    default: usize,
+) -> usize {
+    let raw = clean_value(mapping, name);
+    match raw.parse::<usize>() {
+        Ok(value) if value > 0 => value.min(MAX_CONFIGURED_HISTORY_MESSAGES),
+        _ => default,
+    }
 }
 
 impl fmt::Debug for Settings {
@@ -241,5 +286,105 @@ mod tests {
 
         assert!(!debug.contains(SECRET));
         assert!(!display.contains(SECRET));
+    }
+
+    #[test]
+    fn history_limits_default_when_missing_or_blank() {
+        let mapping = HashMap::new();
+        assert_eq!(
+            max_history_messages_from(&mapping),
+            DEFAULT_MAX_HISTORY_MESSAGES
+        );
+        assert_eq!(
+            max_coding_history_messages_from(&mapping),
+            DEFAULT_MAX_CODING_HISTORY_MESSAGES
+        );
+
+        let mapping = HashMap::from([
+            (ENV_MAX_HISTORY_MESSAGES.to_owned(), "   ".to_owned()),
+            (ENV_MAX_CODING_HISTORY_MESSAGES.to_owned(), "".to_owned()),
+        ]);
+        assert_eq!(
+            max_history_messages_from(&mapping),
+            DEFAULT_MAX_HISTORY_MESSAGES
+        );
+        assert_eq!(
+            max_coding_history_messages_from(&mapping),
+            DEFAULT_MAX_CODING_HISTORY_MESSAGES
+        );
+    }
+
+    #[test]
+    fn history_limits_accept_valid_overrides() {
+        let mapping = HashMap::from([
+            (ENV_MAX_HISTORY_MESSAGES.to_owned(), " 20 ".to_owned()),
+            (ENV_MAX_CODING_HISTORY_MESSAGES.to_owned(), "4".to_owned()),
+        ]);
+        assert_eq!(max_history_messages_from(&mapping), 20);
+        assert_eq!(max_coding_history_messages_from(&mapping), 4);
+    }
+
+    #[test]
+    fn history_limits_fallback_for_invalid_and_zero_values() {
+        for value in ["0", "-1", "abc", "12.5", "1_0", ""] {
+            let mapping = HashMap::from([
+                (ENV_MAX_HISTORY_MESSAGES.to_owned(), value.to_owned()),
+                (ENV_MAX_CODING_HISTORY_MESSAGES.to_owned(), value.to_owned()),
+            ]);
+            assert_eq!(
+                max_history_messages_from(&mapping),
+                DEFAULT_MAX_HISTORY_MESSAGES,
+                "assistant value: {value:?}"
+            );
+            assert_eq!(
+                max_coding_history_messages_from(&mapping),
+                DEFAULT_MAX_CODING_HISTORY_MESSAGES,
+                "coding value: {value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn history_limits_clamp_values_above_the_maximum() {
+        let mapping = HashMap::from([
+            (ENV_MAX_HISTORY_MESSAGES.to_owned(), "101".to_owned()),
+            (ENV_MAX_CODING_HISTORY_MESSAGES.to_owned(), "9999".to_owned()),
+        ]);
+        assert_eq!(
+            max_history_messages_from(&mapping),
+            MAX_CONFIGURED_HISTORY_MESSAGES
+        );
+        assert_eq!(
+            max_coding_history_messages_from(&mapping),
+            MAX_CONFIGURED_HISTORY_MESSAGES
+        );
+    }
+
+    #[test]
+    fn history_limits_are_independent() {
+        let mapping = HashMap::from([
+            (ENV_MAX_HISTORY_MESSAGES.to_owned(), "invalid".to_owned()),
+            (ENV_MAX_CODING_HISTORY_MESSAGES.to_owned(), "3".to_owned()),
+        ]);
+        assert_eq!(
+            max_history_messages_from(&mapping),
+            DEFAULT_MAX_HISTORY_MESSAGES
+        );
+        assert_eq!(max_coding_history_messages_from(&mapping), 3);
+    }
+
+    #[test]
+    fn history_limit_process_env_override_is_restored() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let names = [ENV_MAX_HISTORY_MESSAGES, ENV_MAX_CODING_HISTORY_MESSAGES];
+        let _guard = EnvGuard::new(&names);
+        env::set_var(ENV_MAX_HISTORY_MESSAGES, " 5 ");
+        env::set_var(ENV_MAX_CODING_HISTORY_MESSAGES, "0");
+
+        assert_eq!(max_history_messages(), 5);
+        assert_eq!(
+            max_coding_history_messages(),
+            DEFAULT_MAX_CODING_HISTORY_MESSAGES
+        );
     }
 }

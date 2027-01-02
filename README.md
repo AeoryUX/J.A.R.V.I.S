@@ -12,6 +12,8 @@ Set these variables in your shell or operating-system environment; they are not 
 | `LM_STUDIO_URL` | `http://localhost:1234` | LM Studio base URL. `/v1/chat/completions` is appended automatically. |
 | `LM_STUDIO_MODEL` | unset | Optional model ID. When unset, LM Studio uses its currently loaded model. |
 | `JARVIS_THINKING` | unset / false | Set to `1`, `true`, `yes`, or `on` to prepend `<|think|>` to the system prompt. |
+| `JARVIS_MAX_HISTORY_MESSAGES` | `12` | Rolling Assistant history window (shared by the desktop and web UIs). Blank, invalid, or zero values use the default; values above `100` are clamped to `100`. |
+| `JARVIS_MAX_CODING_HISTORY_MESSAGES` | `6` | Rolling Coding history window for the desktop UI. Same validation and `100` cap as above. |
 
 Previous `<think>...</think>` and channel-thought blocks are removed from assistant responses and assistant history before they are returned or sent back to the model.
 
@@ -52,6 +54,7 @@ Example PowerShell configuration:
 $env:LM_STUDIO_URL = "http://localhost:1234"
 $env:LM_STUDIO_MODEL = "your-model-id-here" # optional
 $env:JARVIS_THINKING = "true"               # optional
+$env:JARVIS_MAX_HISTORY_MESSAGES = "12"     # optional
 cargo run -- --web
 ```
 

@@ -4,30 +4,43 @@ use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 
 use crate::core::chat::{ChatError, ChatProvider, ChatService, Message};
+use crate::core::config;
 
 const HOST: &str = "127.0.0.1";
 const PORT: u16 = 8080;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 64 * 1024;
-const MAX_HISTORY_MESSAGES: usize = 12;
 
-#[derive(Default)]
 struct WebHistory {
     messages: Vec<Message>,
+    max_messages: usize,
+}
+
+impl Default for WebHistory {
+    fn default() -> Self {
+        Self::with_limit(config::DEFAULT_MAX_HISTORY_MESSAGES)
+    }
 }
 
 impl WebHistory {
+    fn with_limit(max_messages: usize) -> Self {
+        Self {
+            messages: Vec::new(),
+            max_messages,
+        }
+    }
+
     fn request_messages(&self, message: &str) -> Vec<Message> {
         let mut messages = self.messages.clone();
         messages.push(Message::user(message));
-        trim_history(&mut messages);
+        trim_history(&mut messages, self.max_messages);
         messages
     }
 
     fn record_exchange(&mut self, user: &str, assistant: &str) {
         self.messages.push(Message::user(user));
         self.messages.push(Message::assistant(assistant));
-        trim_history(&mut self.messages);
+        trim_history(&mut self.messages, self.max_messages);
     }
 
     fn clear(&mut self) {
@@ -35,9 +48,9 @@ impl WebHistory {
     }
 }
 
-fn trim_history(messages: &mut Vec<Message>) {
-    if messages.len() > MAX_HISTORY_MESSAGES {
-        messages.drain(..messages.len() - MAX_HISTORY_MESSAGES);
+fn trim_history(messages: &mut Vec<Message>, limit: usize) {
+    if messages.len() > limit {
+        messages.drain(..messages.len() - limit);
     }
 }
 
@@ -49,7 +62,7 @@ pub fn run<P: ChatProvider>(
 ) -> io::Result<()> {
     let listener = TcpListener::bind((HOST, PORT))?;
     let html = render_index_html(status_label, status_detail);
-    let mut history = WebHistory::default();
+    let mut history = WebHistory::with_limit(config::max_history_messages());
     println!("J.A.R.V.I.S. web UI: http://{}:{}", HOST, PORT);
     io::stdout().flush()?;
 
@@ -743,13 +756,31 @@ mod tests {
         for index in 0..10 {
             history.record_exchange(&format!("u{index}"), &format!("a{index}"));
         }
-        assert_eq!(history.messages.len(), MAX_HISTORY_MESSAGES);
+        assert_eq!(history.messages.len(), config::DEFAULT_MAX_HISTORY_MESSAGES);
 
         let request = history.request_messages("latest");
-        assert_eq!(request.len(), MAX_HISTORY_MESSAGES);
+        assert_eq!(request.len(), config::DEFAULT_MAX_HISTORY_MESSAGES);
         assert_eq!(request.last(), Some(&Message::user("latest")));
         assert!(request.contains(&Message::user("u9")));
         assert!(!request.contains(&Message::user("u0")));
+    }
+
+    #[test]
+    fn web_history_respects_a_configured_limit() {
+        let mut history = WebHistory::with_limit(4);
+        for index in 0..5 {
+            history.record_exchange(&format!("u{index}"), &format!("a{index}"));
+        }
+        assert_eq!(history.messages.len(), 4);
+        assert_eq!(
+            history.request_messages("latest"),
+            vec![
+                Message::assistant("a3"),
+                Message::user("u4"),
+                Message::assistant("a4"),
+                Message::user("latest"),
+            ]
+        );
     }
 
     #[test]

@@ -19,6 +19,7 @@ use eframe::egui::{
 };
 
 use crate::core::chat::{ChatError, ChatProvider, ChatService, Message, StreamCompletion};
+use crate::core::config;
 use crate::core::memory::{
     self, DesktopHistory, NoteContext, StoredMessage, StoredMessageRole, VaultNote,
 };
@@ -604,6 +605,8 @@ struct DesktopApp {
     copied_message: Option<(usize, Instant)>,
     copied_code: Option<(usize, Instant)>,
     history_path: Option<PathBuf>,
+    max_history_messages: usize,
+    max_coding_history_messages: usize,
 }
 
 impl DesktopApp {
@@ -708,6 +711,8 @@ impl DesktopApp {
             copied_message: None,
             copied_code: None,
             history_path,
+            max_history_messages: config::max_history_messages(),
+            max_coding_history_messages: config::max_coding_history_messages(),
         }
     }
 
@@ -1085,7 +1090,10 @@ impl DesktopApp {
             messages.push(Message::system(memory::format_context(context)));
         }
         // submit_text has already pushed the current user turn onto self.messages.
-        messages.extend(history_request_messages(&self.messages));
+        messages.extend(capped_history_request_messages(
+            &self.messages,
+            self.max_history_messages,
+        ));
         messages
     }
 
@@ -1229,7 +1237,7 @@ impl DesktopApp {
         let mut request_messages = vec![Message::system(CODING_SYSTEM_PROMPT)];
         request_messages.extend(capped_history_request_messages(
             &self.coding_messages,
-            MAX_CODING_HISTORY_MESSAGES,
+            self.max_coding_history_messages,
         ));
         match self.command_tx.send(WorkerCommand::Chat {
             request_id: id,
@@ -3861,21 +3869,11 @@ fn format_timestamp_utc(secs_since_epoch: u64) -> String {
     format!("{hours:02}:{minutes:02} UTC")
 }
 
-/// Rolling conversation window: how many past user/assistant messages are
-/// replayed to the model with each request (oldest beyond this are dropped).
-const MAX_HISTORY_MESSAGES: usize = 12;
-
-/// Coding prompts embed the full code snippet, so the replayed window is
-/// smaller to keep request sizes bounded.
-const MAX_CODING_HISTORY_MESSAGES: usize = 6;
-
 const CODING_SYSTEM_PROMPT: &str =
     "You are J.A.R.V.I.S., a concise local coding assistant.";
 
-fn history_request_messages(messages: &[DisplayMessage]) -> Vec<Message> {
-    capped_history_request_messages(messages, MAX_HISTORY_MESSAGES)
-}
-
+/// Rolling conversation window: how many past user/assistant messages are
+/// replayed to the model with each request (oldest beyond this are dropped).
 fn capped_history_request_messages(messages: &[DisplayMessage], limit: usize) -> Vec<Message> {
     let kept: Vec<&DisplayMessage> = messages
         .iter()
@@ -4071,7 +4069,8 @@ mod tests {
             display(MessageRole::Assistant, "a1"),
             display(MessageRole::Error, "boom"),
         ];
-        let replayed = history_request_messages(&messages);
+        let replayed =
+            capped_history_request_messages(&messages, config::DEFAULT_MAX_HISTORY_MESSAGES);
         assert_eq!(
             replayed,
             vec![
@@ -4111,8 +4110,9 @@ mod tests {
                 timestamp: "00:00 UTC".to_owned(),
             })
             .collect();
-        let replayed = history_request_messages(&messages);
-        assert_eq!(replayed.len(), MAX_HISTORY_MESSAGES);
+        let replayed =
+            capped_history_request_messages(&messages, config::DEFAULT_MAX_HISTORY_MESSAGES);
+        assert_eq!(replayed.len(), config::DEFAULT_MAX_HISTORY_MESSAGES);
         assert_eq!(replayed.last().unwrap().content, "m19");
         assert_eq!(replayed.first().unwrap().content, "m8");
     }
