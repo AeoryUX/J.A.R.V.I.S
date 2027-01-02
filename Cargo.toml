@@ -5,6 +5,14 @@ edition = "2021"
 description = "AI Integrated with human life"
 license = "MIT"
 
+[[bin]]
+name = "jarvis"
+path = "src/main.rs"
+
+[[bin]]
+name = "jarvis-desktop"
+path = "src/bin/jarvis-desktop.rs"
+
 [dependencies]
 eframe = { version = "=0.38.1", default-features = false, features = ["glow", "default_fonts", "clipboard", "links", "system_fonts"] }
 egui = "=0.38.1"

@@ -19,6 +19,7 @@ use eframe::egui::{
 };
 
 use crate::core::chat::{ChatError, ChatProvider, ChatService, Message, StreamCompletion};
+use crate::core::agent::{self, workspace::ProjectRoot};
 use crate::core::config;
 use crate::core::memory::{
     self, DesktopHistory, NoteContext, StoredMessage, StoredMessageRole, VaultNote,
@@ -29,12 +30,26 @@ use crate::providers::openai_compat::{
 };
 use crate::ui::cli::EchoProvider;
 
-const REPAINT_INTERVAL: Duration = Duration::from_millis(50);
-const BOOT_DURATION: Duration = Duration::from_secs(5);
+const STATUS_PULSE_INTERVAL: Duration = Duration::from_millis(90);
+const BOOT_DURATION: Duration = Duration::from_millis(4200);
+const BOOT_EXIT_DURATION: Duration = Duration::from_millis(360);
+const RIPPLE_DURATION: Duration = Duration::from_millis(750);
+const MESSAGE_ENTER_DURATION: Duration = Duration::from_millis(240);
+const COMPLETION_BADGE_DURATION: Duration = Duration::from_millis(4000);
+const STALL_WARN_AFTER: Duration = Duration::from_secs(10);
 const TEST_CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
 const COPY_FEEDBACK_DURATION: Duration = Duration::from_millis(1800);
 const CHAT_COLUMN_MAX_WIDTH: f32 = 820.0;
+const SETTINGS_WIDTH: f32 = 720.0;
 const SIDEBAR_WIDTH: f32 = 228.0;
+
+const SPINNER_GLYPHS: [char; 10] = ['·', '✢', '✳', '✶', '✻', '✽', '✻', '✶', '✳', '✢'];
+const BOOT_PHASES: [(&str, &str); 4] = [
+    ("Core", "Initializing runtime"),
+    ("Memory", "Loading transcript store"),
+    ("Provider", "Preparing API client"),
+    ("UI", "Warming workspace"),
+];
 
 const STARTER_PROMPTS: [&str; 4] = [
     "Summarize what you can help with",
@@ -43,42 +58,44 @@ const STARTER_PROMPTS: [&str; 4] = [
     "Brainstorm a small weekend project",
 ];
 
-// Deeper graphite-obsidian palette with restrained cyan-blue accents.
-const BG_OBSIDIAN: Color32 = Color32::from_rgb(9, 11, 16);
-const BG_CANVAS: Color32 = Color32::from_rgb(12, 15, 22);
-const BG_SURFACE: Color32 = Color32::from_rgb(18, 23, 34);
-const BG_SURFACE_ELEVATED: Color32 = Color32::from_rgb(22, 28, 41);
-const BG_COMPOSER: Color32 = Color32::from_rgb(16, 21, 31);
-const BG_INPUT_WELL: Color32 = Color32::from_rgb(11, 14, 21);
+// Navy + Black palette with crisp surfaces and restrained blue accents.
+const BG_OBSIDIAN: Color32 = Color32::from_rgb(7, 10, 16); // #070A10 Canvas
+const BG_CANVAS: Color32 = Color32::from_rgb(7, 10, 16); // #070A10 Canvas
+const BG_PANEL: Color32 = Color32::from_rgb(13, 21, 38); // #0D1526 Panel
+const BG_SURFACE: Color32 = Color32::from_rgb(19, 31, 56); // #131F38 Surface
+const BG_SURFACE_ELEVATED: Color32 = Color32::from_rgb(23, 37, 66);
+const BG_COMPOSER: Color32 = Color32::from_rgb(13, 21, 38); // #0D1526 Panel
+const BG_INPUT_WELL: Color32 = Color32::from_rgb(9, 14, 24);
 
-const BG_USER_BUBBLE: Color32 = Color32::from_rgb(17, 36, 54);
-const STROKE_USER_BUBBLE: Color32 = Color32::from_rgb(33, 74, 108);
-const BG_ASSISTANT_BUBBLE: Color32 = Color32::from_rgb(18, 23, 34);
-const STROKE_ASSISTANT_BUBBLE: Color32 = Color32::from_rgb(33, 42, 59);
-const BG_ERROR_BUBBLE: Color32 = Color32::from_rgb(41, 20, 29);
-const STROKE_ERROR_BUBBLE: Color32 = Color32::from_rgb(108, 44, 62);
+const BG_USER_BUBBLE: Color32 = Color32::from_rgb(19, 37, 70);
+const STROKE_USER_BUBBLE: Color32 = Color32::from_rgb(44, 83, 148);
+const BG_ASSISTANT_BUBBLE: Color32 = Color32::from_rgb(13, 21, 38); // #0D1526
+const STROKE_ASSISTANT_BUBBLE: Color32 = Color32::from_rgb(31, 51, 92); // #1F335C
+const BG_ERROR_BUBBLE: Color32 = Color32::from_rgb(40, 18, 25);
+const STROKE_ERROR_BUBBLE: Color32 = Color32::from_rgb(122, 46, 58);
 
-const BG_NAV_ACTIVE: Color32 = Color32::from_rgb(19, 28, 43);
-const BG_NAV_HOVER: Color32 = Color32::from_rgb(16, 21, 31);
-const STROKE_NAV_ACTIVE: Color32 = Color32::from_rgb(34, 58, 84);
-const BORDER_HAIRLINE: Color32 = Color32::from_rgb(29, 36, 50);
-const BORDER_STRONG: Color32 = Color32::from_rgb(43, 54, 74);
+const BG_NAV_ACTIVE: Color32 = Color32::from_rgb(19, 31, 56); // #131F38
+const BG_NAV_HOVER: Color32 = Color32::from_rgb(15, 25, 46);
+const STROKE_NAV_ACTIVE: Color32 = Color32::from_rgb(40, 70, 126);
+const BORDER_HAIRLINE: Color32 = Color32::from_rgb(31, 51, 92); // #1F335C
+const BORDER_STRONG: Color32 = Color32::from_rgb(43, 72, 128);
 
-const TEXT_PRIMARY: Color32 = Color32::from_rgb(236, 241, 248);
-const TEXT_SECONDARY: Color32 = Color32::from_rgb(142, 155, 178);
-const TEXT_DIM: Color32 = Color32::from_rgb(93, 105, 126);
+const TEXT_PRIMARY: Color32 = Color32::from_rgb(230, 238, 248); // #E6EEF8
+const TEXT_SECONDARY: Color32 = Color32::from_rgb(140, 163, 199); // #8CA3C7
+const TEXT_DIM: Color32 = Color32::from_rgb(96, 118, 154);
 
-const ACCENT_CYAN: Color32 = Color32::from_rgb(56, 189, 248); // #38BDF8
-const ACCENT_BLUE: Color32 = Color32::from_rgb(14, 165, 233); // #0EA5E9
-const ACCENT_TEXT: Color32 = Color32::from_rgb(125, 211, 252);
-const ACCENT_BG_SOFT: Color32 = Color32::from_rgb(13, 32, 48);
-const ACCENT_BORDER_SOFT: Color32 = Color32::from_rgb(26, 72, 104);
+const ACCENT_CYAN: Color32 = Color32::from_rgb(124, 196, 250); // #7CC4FA Glow/Shimmer
+const ACCENT_BLUE: Color32 = Color32::from_rgb(59, 130, 246); // #3B82F6 Accent
+const ACCENT_TEXT: Color32 = Color32::from_rgb(124, 196, 250); // #7CC4FA
+const ACCENT_BG_SOFT: Color32 = Color32::from_rgb(14, 28, 56);
+const ACCENT_BORDER_SOFT: Color32 = Color32::from_rgb(39, 79, 148);
 
-const SUCCESS_DOT: Color32 = Color32::from_rgb(74, 222, 128);
-const SUCCESS_BG: Color32 = Color32::from_rgb(14, 34, 26);
-const SUCCESS_BORDER: Color32 = Color32::from_rgb(30, 82, 56);
-const SUCCESS_TEXT: Color32 = Color32::from_rgb(187, 247, 208);
-const ERROR_TEXT: Color32 = Color32::from_rgb(253, 164, 175);
+const SUCCESS_DOT: Color32 = Color32::from_rgb(52, 211, 153); // #34D399 OK
+const SUCCESS_BG: Color32 = Color32::from_rgb(11, 34, 29);
+const SUCCESS_BORDER: Color32 = Color32::from_rgb(26, 92, 71);
+const SUCCESS_TEXT: Color32 = Color32::from_rgb(167, 243, 208);
+const WARN_COLOR: Color32 = Color32::from_rgb(251, 191, 36); // #FBBF24 Warn
+const ERROR_TEXT: Color32 = Color32::from_rgb(248, 113, 113); // #F87171 Err
 
 /// Type-erased runner so the worker thread can swap `ChatService<P>` implementations live.
 trait ChatRunner: Send {
@@ -239,44 +256,173 @@ where
     .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()))
 }
 
+fn configure_system_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+
+    #[cfg(windows)]
+    {
+        let load_font = |path: &str| -> Option<Arc<egui::FontData>> {
+            std::fs::read(path)
+                .ok()
+                .map(|bytes| Arc::new(egui::FontData::from_owned(bytes)))
+        };
+
+        if let Some(segoe) = load_font(r"C:\Windows\Fonts\segoeui.ttf") {
+            fonts.font_data.insert("segoe_ui".to_owned(), segoe);
+            fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .insert(0, "segoe_ui".to_owned());
+        }
+
+        let mono_font = load_font(r"C:\Windows\Fonts\CascadiaMono.ttf")
+            .or_else(|| load_font(r"C:\Windows\Fonts\consola.ttf"));
+        if let Some(mono) = mono_font {
+            fonts.font_data.insert("system_mono".to_owned(), mono);
+            fonts
+                .families
+                .entry(egui::FontFamily::Monospace)
+                .or_default()
+                .insert(0, "system_mono".to_owned());
+        }
+
+        let mut prose_chain = fonts
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(georgia) = load_font(r"C:\Windows\Fonts\georgia.ttf") {
+            fonts.font_data.insert("georgia_prose".to_owned(), georgia);
+            prose_chain.insert(0, "georgia_prose".to_owned());
+        }
+        fonts
+            .families
+            .insert(egui::FontFamily::Name("prose".into()), prose_chain);
+    }
+
+    #[cfg(not(windows))]
+    {
+        let prose_chain = fonts
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        fonts
+            .families
+            .insert(egui::FontFamily::Name("prose".into()), prose_chain);
+    }
+
+    ctx.set_fonts(fonts);
+}
+
 fn configure_theme(ctx: &egui::Context) {
+    configure_system_fonts(ctx);
     ctx.set_theme(egui::Theme::Dark);
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = BG_CANVAS;
-    visuals.window_fill = BG_SURFACE;
+    visuals.window_fill = BG_PANEL;
     visuals.extreme_bg_color = BG_INPUT_WELL;
     visuals.faint_bg_color = BG_NAV_HOVER;
     visuals.override_text_color = Some(TEXT_PRIMARY);
-    visuals.selection.bg_fill = Color32::from_rgb(20, 62, 96);
+    visuals.selection.bg_fill = Color32::from_rgb(24, 52, 98);
     visuals.selection.stroke = Stroke::new(1.0, ACCENT_CYAN);
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER_HAIRLINE);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
-    visuals.widgets.inactive.bg_fill = BG_SURFACE_ELEVATED;
-    visuals.widgets.inactive.weak_bg_fill = BG_SURFACE_ELEVATED;
+    visuals.widgets.inactive.bg_fill = BG_SURFACE;
+    visuals.widgets.inactive.weak_bg_fill = BG_SURFACE;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER_HAIRLINE);
     visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(27, 35, 51);
-    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(27, 35, 51);
+    visuals.widgets.hovered.bg_fill = BG_SURFACE_ELEVATED;
+    visuals.widgets.hovered.weak_bg_fill = BG_SURFACE_ELEVATED;
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT_BLUE);
     visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
-    visuals.widgets.active.bg_fill = Color32::from_rgb(30, 42, 62);
-    visuals.widgets.active.weak_bg_fill = Color32::from_rgb(30, 42, 62);
+    visuals.widgets.active.bg_fill = Color32::from_rgb(28, 45, 82);
+    visuals.widgets.active.weak_bg_fill = Color32::from_rgb(28, 45, 82);
     visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT_CYAN);
     visuals.widgets.active.corner_radius = CornerRadius::same(8);
     visuals.window_corner_radius = CornerRadius::same(12);
     visuals.popup_shadow = egui::epaint::Shadow {
         offset: [0, 8],
-        blur: 20,
+        blur: 22,
         spread: 0,
-        color: Color32::from_black_alpha(120),
+        color: Color32::from_black_alpha(150),
     };
     ctx.set_visuals(visuals);
 
     let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
     style.spacing.item_spacing = Vec2::new(8.0, 8.0);
-    style.spacing.button_padding = Vec2::new(12.0, 7.0);
+    style.spacing.button_padding = Vec2::new(14.0, 8.0);
     style.spacing.scroll.bar_width = 6.0;
     ctx.set_style_of(egui::Theme::Dark, style);
+}
+
+fn parse_reduce_motion(value: Option<&str>) -> bool {
+    value
+        .map(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn read_reduce_motion_env() -> bool {
+    parse_reduce_motion(std::env::var("JARVIS_REDUCE_MOTION").ok().as_deref())
+}
+
+fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    a + (b - a) * t
+}
+
+fn ease_out_cubic(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    let inv = 1.0 - t;
+    1.0 - inv * inv * inv
+}
+
+#[cfg(test)]
+fn ease_in_out_cubic(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if t < 0.5 {
+        4.0 * t * t * t
+    } else {
+        1.0 - (-2.0 * t + 2.0).powi(3) * 0.5
+    }
+}
+
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let ch = |x: u8, y: u8| -> u8 { (x as f32 + (y as f32 - x as f32) * t).round() as u8 };
+    Color32::from_rgba_unmultiplied(ch(a.r(), b.r()), ch(a.g(), b.g()), ch(a.b(), b.b()), ch(a.a(), b.a()))
+}
+
+fn ping_pong_glyph_index(elapsed_secs: f64, frame_duration: f64, len: usize) -> usize {
+    if len == 0 || frame_duration <= 0.0 || elapsed_secs <= 0.0 {
+        return 0;
+    }
+    let step = (elapsed_secs / frame_duration).floor() as usize;
+    step % len
+}
+
+fn shimmer_intensity(char_index: usize, char_count: usize, phase: f32) -> f32 {
+    if char_count == 0 {
+        return 0.0;
+    }
+    let norm = if char_count == 1 {
+        0.5
+    } else {
+        char_index as f32 / (char_count - 1) as f32
+    };
+    let wave_pos = phase.rem_euclid(1.4) - 0.2;
+    let dist = (norm - wave_pos).abs();
+    (1.0 - (dist / 0.24)).clamp(0.0, 1.0).powi(2)
+}
+
+fn is_stalled(elapsed_since_progress: Duration) -> bool {
+    elapsed_since_progress >= STALL_WARN_AFTER
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -331,6 +477,10 @@ enum WorkerEvent {
         id: u64,
         result: Result<Vec<String>, ChatError>,
     },
+    ModelDetected {
+        id: u64,
+        models: Option<Vec<String>>,
+    },
     CompatibilityResult {
         id: u64,
         report: CompatibilityReport,
@@ -380,7 +530,7 @@ const BUILT_IN_SKILLS: [(&str, &str, SkillProbe); 6] = [
         SkillProbe::Local("Local vault scanner and bounded context loader are available."),
     ),
     (
-        "Coding Workspace",
+        "Code Workspace",
         "Separate coding history, file loading, and task prompts.",
         SkillProbe::Local("Separate Coding workspace and prompt builder are available."),
     ),
@@ -437,14 +587,30 @@ fn stored_from_display(message: &DisplayMessage, metadata: Option<&str>) -> Stor
     }
 }
 
+struct SonarRipple {
+    origin: egui::Pos2,
+    spawned: Instant,
+}
+
 struct ActiveStream {
     request_id: u64,
     target: RequestTarget,
+    started: Instant,
+    last_progress: Instant,
     cancel: Arc<AtomicBool>,
+}
+
+struct CompletionBadge {
+    target: RequestTarget,
+    elapsed_ms: u64,
+    finished_at: Instant,
 }
 
 struct BootSplash {
     started: Instant,
+    exit_started: Option<Instant>,
+    ripples: Vec<SonarRipple>,
+    cursor_offset: Vec2,
     complete: bool,
 }
 
@@ -452,8 +618,24 @@ impl BootSplash {
     fn new() -> Self {
         Self {
             started: Instant::now(),
+            exit_started: None,
+            ripples: Vec::new(),
+            cursor_offset: Vec2::ZERO,
             // Unit tests never need to wait through the visual launch animation.
             complete: cfg!(test),
+        }
+    }
+
+    fn begin_exit(&mut self) {
+        if self.exit_started.is_none() {
+            self.exit_started = Some(Instant::now());
+        }
+    }
+
+    fn exit_progress(&self) -> f32 {
+        match self.exit_started {
+            Some(at) => (at.elapsed().as_secs_f32() / BOOT_EXIT_DURATION.as_secs_f32()).clamp(0.0, 1.0),
+            None => 0.0,
         }
     }
 }
@@ -511,6 +693,34 @@ impl CodingAction {
             Self::FindBugs => "Find bugs, edge cases, and security issues concisely.",
             Self::Refactor => "Refactor while preserving behavior; return code in a fenced block.",
             Self::WriteTests => "Write useful tests and return them in a fenced code block.",
+        }
+    }
+}
+
+struct ProjectWorkspace {
+    folder: String,
+    root: Option<ProjectRoot>,
+    draft: String,
+    limit: usize,
+    history_start: usize,
+    session: Option<agent::Session>,
+    timelines: Vec<agent::Timeline>,
+    error: Option<String>,
+    single_file: bool,
+}
+
+impl Default for ProjectWorkspace {
+    fn default() -> Self {
+        Self {
+            folder: String::new(),
+            root: None,
+            draft: String::new(),
+            limit: 8,
+            history_start: 0,
+            session: None,
+            timelines: Vec::new(),
+            error: None,
+            single_file: false,
         }
     }
 }
@@ -579,9 +789,17 @@ struct DesktopApp {
     coding_messages: Vec<DisplayMessage>,
     coding_metadata: Vec<Option<String>>,
     coding: CodingWorkspace,
+    project: ProjectWorkspace,
     memory: MemoryWorkspace,
     boot: BootSplash,
     active_stream: Option<ActiveStream>,
+    completion_badge: Option<CompletionBadge>,
+    message_entered_at: Vec<Instant>,
+    coding_entered_at: Vec<Instant>,
+    detected_model: Option<String>,
+    active_probe: Option<u64>,
+    models_verified: Option<bool>,
+    reduce_motion: bool,
     stream_text: String,
     input: String,
     input_error: Option<String>,
@@ -676,7 +894,13 @@ impl DesktopApp {
                 }
             }
         }
-        Self {
+        let now = Instant::now();
+        let settled = now
+            .checked_sub(MESSAGE_ENTER_DURATION * 2)
+            .unwrap_or(now);
+        let message_entered_at = vec![settled; messages.len()];
+        let coding_entered_at = vec![settled; coding_messages.len()];
+        let mut app = Self {
             command_tx,
             event_tx,
             event_rx,
@@ -685,9 +909,17 @@ impl DesktopApp {
             coding_messages,
             coding_metadata,
             coding: CodingWorkspace::default(),
+            project: ProjectWorkspace::default(),
             memory: MemoryWorkspace::default(),
             boot: BootSplash::new(),
             active_stream: None,
+            completion_badge: None,
+            message_entered_at,
+            coding_entered_at,
+            detected_model: None,
+            active_probe: None,
+            models_verified: None,
+            reduce_motion: read_reduce_motion_env(),
             stream_text: String::new(),
             input: String::new(),
             input_error: None,
@@ -713,6 +945,54 @@ impl DesktopApp {
             history_path,
             max_history_messages: config::max_history_messages(),
             max_coding_history_messages: config::max_coding_history_messages(),
+        };
+        if !cfg!(test) {
+            app.spawn_model_probe();
+        }
+        app
+    }
+
+    fn spawn_model_probe(&mut self) {
+        let config = &self.active_config;
+        if config.preset.is_offline()
+            || !config.model.trim().is_empty()
+            || config.validate().is_err()
+        {
+            return;
+        }
+        let probe_config = config.clone();
+        let id = self.alloc_id();
+        self.active_probe = Some(id);
+        let event_tx = self.event_tx.clone();
+        thread::spawn(move || {
+            let provider = OpenAiCompatProvider::from_config(&probe_config)
+                .with_timeout(Duration::from_secs(4));
+            let models = provider.list_models().ok();
+            let _ = event_tx.send(WorkerEvent::ModelDetected { id, models });
+        });
+    }
+
+    // Only the latest probe of the applied endpoint can change its status.
+    // An empty successful response verifies connectivity without naming a model.
+    fn record_models(&mut self, id: u64, models: Option<&[String]>) {
+        if self.active_probe == Some(id) {
+            self.active_probe = None;
+            self.models_verified = Some(models.is_some());
+            self.detected_model = models.and_then(|list| list.first()).cloned();
+        }
+    }
+
+    fn connection_status(&self) -> (&'static str, Color32) {
+        if self.pending_swap.is_some() {
+            ("Reconnecting…", WARN_COLOR)
+        } else if self.active_config.preset.is_offline() {
+            ("Offline echo", ACCENT_BLUE)
+        } else {
+            match self.models_verified {
+                None => ("Not probed", WARN_COLOR),
+                Some(true) => ("Connected", SUCCESS_DOT),
+                Some(false) => ("Probe failed", WARN_COLOR),
+            }
         }
     }
 
@@ -738,10 +1018,12 @@ impl DesktopApp {
             RequestTarget::Assistant => {
                 self.messages.push(message);
                 self.message_metadata.push(metadata);
+                self.message_entered_at.push(Instant::now());
             }
             RequestTarget::Coding => {
                 self.coding_messages.push(message);
                 self.coding_metadata.push(metadata);
+                self.coding_entered_at.push(Instant::now());
             }
         }
         self.persist_history();
@@ -793,7 +1075,22 @@ impl DesktopApp {
         self.active_stream.as_ref().map(|active| active.target)
     }
 
+    fn archive_agent(&mut self) {
+        if let Some(session) = self.project.session.take() {
+            let timeline = session.close();
+            if !timeline.rows.is_empty() {
+                if self.project.timelines.len() >= 12 {
+                    self.project.timelines.remove(0);
+                }
+                self.project.timelines.push(timeline);
+            }
+        }
+    }
+
     fn finish_stream_event(&mut self, target: RequestTarget) {
+        if target == RequestTarget::Coding {
+            self.archive_agent();
+        }
         self.active_stream = None;
         if target == RequestTarget::Assistant {
             self.pending_chat = None;
@@ -801,6 +1098,10 @@ impl DesktopApp {
     }
 
     fn cancel_active_stream(&mut self) {
+        if self.project.session.is_some() {
+            self.archive_agent();
+            self.stream_text.clear();
+        }
         if let Some(active) = self.active_stream.take() {
             active.cancel.store(true, Ordering::Relaxed);
             if !self.stream_text.is_empty() {
@@ -828,6 +1129,7 @@ impl DesktopApp {
 
     /// Apply completed worker and probe events without blocking the UI thread.
     fn poll_events(&mut self, ctx: &egui::Context) {
+        self.poll_agent();
         if let Some((_, at)) = self.copied_message {
             if at.elapsed() >= COPY_FEEDBACK_DURATION {
                 self.copied_message = None;
@@ -836,6 +1138,11 @@ impl DesktopApp {
         if let Some((_, at)) = self.copied_code {
             if at.elapsed() >= COPY_FEEDBACK_DURATION {
                 self.copied_code = None;
+            }
+        }
+        if let Some(badge) = &self.completion_badge {
+            if badge.finished_at.elapsed() >= COMPLETION_BADGE_DURATION {
+                self.completion_badge = None;
             }
         }
 
@@ -856,6 +1163,9 @@ impl DesktopApp {
                         if !self.stream_matches(request_id, target) {
                             continue;
                         }
+                        if let Some(active) = self.active_stream.as_mut() {
+                            active.last_progress = Instant::now();
+                        }
                         self.stream_text.push_str(&text);
                         if target == RequestTarget::Assistant {
                             self.scroll_to_bottom = true;
@@ -872,6 +1182,13 @@ impl DesktopApp {
                             continue;
                         }
                         let content = std::mem::take(&mut self.stream_text);
+                        if let Some(session) = self.project.session.as_mut() {
+                            if session.accept(&content) {
+                                continue;
+                            }
+                        }
+                        let elapsed_ms = self.project.session.as_ref()
+                            .map_or(elapsed_ms, |s| s.started.elapsed().as_millis() as u64);
                         let metadata = Some(format!(
                             "{:.1}s · {} chars",
                             elapsed_ms as f64 / 1000.0,
@@ -883,12 +1200,20 @@ impl DesktopApp {
                             content,
                             metadata,
                         );
+                        self.completion_badge = Some(CompletionBadge {
+                            target,
+                            elapsed_ms,
+                            finished_at: Instant::now(),
+                        });
                         self.finish_stream_event(target);
                         self.scroll_to_bottom = true;
                     }
                     WorkerEvent::Cancelled { request_id, target } => {
                         if !self.stream_matches(request_id, target) {
                             continue;
+                        }
+                        if self.project.session.is_some() {
+                            self.stream_text.clear();
                         }
                         if !self.stream_text.is_empty() {
                             let partial = std::mem::take(&mut self.stream_text);
@@ -908,6 +1233,9 @@ impl DesktopApp {
                     } => {
                         if !self.stream_matches(request_id, target) {
                             continue;
+                        }
+                        if self.project.session.is_some() {
+                            self.stream_text.clear();
                         }
                         if !self.stream_text.is_empty() {
                             let partial = std::mem::take(&mut self.stream_text);
@@ -929,7 +1257,11 @@ impl DesktopApp {
                         self.pending_swap = None;
                         self.status_label = config.display_label();
                         self.status_detail = config.status_detail();
+                        self.detected_model = None;
                         self.active_config = config;
+                        self.active_probe = None;
+                        self.models_verified = None;
+                        self.spawn_model_probe();
                         let summary = if self.active_config.preset.is_offline() {
                             "Switched to Offline Echo (local echo, no network required).".to_owned()
                         } else {
@@ -945,6 +1277,7 @@ impl DesktopApp {
                             continue;
                         }
                         self.pending_test = None;
+                        self.record_models(id, result.as_deref().ok());
                         match result {
                             Ok(models) => {
                                 let message = if models.is_empty() {
@@ -966,6 +1299,7 @@ impl DesktopApp {
                                     )
                                 };
                                 self.discovered_models = models;
+
                                 self.connection_feedback = Some(FeedbackState::Success(message));
                             }
                             Err(error) => {
@@ -975,11 +1309,25 @@ impl DesktopApp {
                             }
                         }
                     }
+                    WorkerEvent::ModelDetected { id, models } => {
+                        self.record_models(id, models.as_deref());
+                    }
                     WorkerEvent::CompatibilityResult { id, report } => {
                         if self.pending_compatibility != Some(id) {
                             continue;
                         }
                         self.pending_compatibility = None;
+                        if self.active_probe == Some(id) {
+                            match report.models.status {
+                                CompatibilityStatus::Supported => {
+                                    self.active_probe = None;
+                                    self.models_verified = Some(true);
+                                }
+                                CompatibilityStatus::PartialIgnored => self.record_models(id, Some(&[])),
+                                CompatibilityStatus::Unsupported => self.record_models(id, None),
+                                CompatibilityStatus::Untested => self.active_probe = None,
+                            }
+                        }
                         self.compatibility_report = Some(report);
                     }
                 },
@@ -1055,11 +1403,15 @@ impl DesktopApp {
         self.scroll_to_bottom = true;
         let id = self.alloc_id();
         let cancel = Arc::new(AtomicBool::new(false));
+        let now = Instant::now();
         self.active_stream = Some(ActiveStream {
             request_id: id,
             target: RequestTarget::Assistant,
+            started: now,
+            last_progress: now,
             cancel: cancel.clone(),
         });
+        self.completion_badge = None;
         self.pending_chat = Some(id);
         self.stream_text.clear();
         match self.command_tx.send(WorkerCommand::Chat {
@@ -1161,6 +1513,17 @@ impl DesktopApp {
     }
 
     fn load_coding_file(&mut self) {
+        if let Some(root) = &self.project.root {
+            match root.read(self.coding.path.trim()) {
+                Ok(text) => {
+                    self.coding.code = text;
+                    self.coding.prompt.clear();
+                    self.coding.error = None;
+                }
+                Err(e) => self.coding.error = Some(e),
+            }
+            return;
+        }
         const MAX_CODE_FILE_BYTES: u64 = 256 * 1024;
         let path = self.coding.path.trim().to_owned();
         if path.is_empty() {
@@ -1224,21 +1587,81 @@ impl DesktopApp {
             self.coding.prompt.clone()
         };
         self.push_target_message(RequestTarget::Coding, MessageRole::User, prompt, None);
-        let id = self.alloc_id();
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.active_stream = Some(ActiveStream {
-            request_id: id,
-            target: RequestTarget::Coding,
-            cancel: cancel.clone(),
-        });
-        self.stream_text.clear();
-        // submit_coding has already pushed the current prompt onto
-        // coding_messages, so the replay includes this turn.
         let mut request_messages = vec![Message::system(CODING_SYSTEM_PROMPT)];
         request_messages.extend(capped_history_request_messages(
             &self.coding_messages,
             self.max_coding_history_messages,
         ));
+        self.send_coding_turn(request_messages, Arc::new(AtomicBool::new(false)));
+    }
+
+    fn submit_project(&mut self) {
+        if self.active_stream.is_some()
+            || self.pending_swap.is_some()
+            || self.project.draft.trim().is_empty()
+        {
+            return;
+        }
+        let Some(root) = self.project.root.clone() else {
+            return;
+        };
+        let prompt = std::mem::take(&mut self.project.draft);
+        self.push_target_message(RequestTarget::Coding, MessageRole::User, prompt, None);
+        let mut messages = vec![Message::system(agent::protocol::PROMPT)];
+        messages.extend(capped_history_request_messages(
+            &self.coding_messages[self.project.history_start..],
+            self.max_coding_history_messages,
+        ));
+        let cancel = Arc::new(AtomicBool::new(false));
+        if !self.active_config.preset.is_offline() {
+            self.project.session = Some(agent::Session::new(
+                root,
+                self.coding_messages.len() - 1,
+                self.project.limit,
+                messages.clone(),
+                cancel.clone(),
+            ));
+        }
+        self.send_coding_turn(messages, cancel);
+    }
+
+    fn poll_agent(&mut self) {
+        let Some(session) = self.project.session.as_mut() else {
+            return;
+        };
+        match session.poll() {
+            agent::Next::Wait => {}
+            agent::Next::Request(messages) => {
+                if let Some(active) = &self.active_stream {
+                    self.send_coding_turn(messages, active.cancel.clone());
+                }
+            }
+            agent::Next::End(summary) => {
+                let elapsed_ms = session.started.elapsed().as_millis() as u64;
+                let target = RequestTarget::Coding;
+                self.finish_stream_event(target);
+                self.push_target_message(target, MessageRole::Assistant, summary, None);
+                self.completion_badge = Some(CompletionBadge {
+                    target,
+                    elapsed_ms,
+                    finished_at: Instant::now(),
+                });
+            }
+        }
+    }
+
+    fn send_coding_turn(&mut self, request_messages: Vec<Message>, cancel: Arc<AtomicBool>) {
+        let id = self.alloc_id();
+        let now = Instant::now();
+        self.active_stream = Some(ActiveStream {
+            request_id: id,
+            target: RequestTarget::Coding,
+            started: now,
+            last_progress: now,
+            cancel: cancel.clone(),
+        });
+        self.completion_badge = None;
+        self.stream_text.clear();
         match self.command_tx.send(WorkerCommand::Chat {
             request_id: id,
             target: RequestTarget::Coding,
@@ -1247,7 +1670,7 @@ impl DesktopApp {
         }) {
             Ok(()) => {}
             Err(_) => {
-                self.active_stream = None;
+                self.finish_stream_event(RequestTarget::Coding);
                 self.push_target_message(
                     RequestTarget::Coding,
                     MessageRole::Error,
@@ -1259,21 +1682,34 @@ impl DesktopApp {
     }
 
     fn clear_coding(&mut self) {
-        self.invalidate_active_stream();
+        if self.active_target() == Some(RequestTarget::Coding) {
+            self.invalidate_active_stream();
+        }
+        self.project.timelines.clear();
+        self.project.history_start = 0;
+        self.project.draft.clear();
         self.coding_messages.clear();
         self.coding_metadata.clear();
+        self.coding_entered_at.clear();
+        self.completion_badge = None;
         self.coding.prompt.clear();
         self.coding.error = None;
         self.coding.copied = None;
-        self.stream_text.clear();
+        if self.active_stream.is_none() {
+            self.stream_text.clear();
+        }
         self.persist_history();
     }
 
     fn clear_chat(&mut self) {
-        self.invalidate_active_stream();
+        if self.active_target() != Some(RequestTarget::Coding) {
+            self.invalidate_active_stream();
+        }
         self.memory.context = None;
         self.messages.clear();
         self.message_metadata.clear();
+        self.message_entered_at.clear();
+        self.completion_badge = None;
         self.input.clear();
         self.input_error = None;
         self.copied_message = None;
@@ -1351,6 +1787,12 @@ impl DesktopApp {
         let config = self.draft_config.clone();
         let id = self.alloc_id();
         self.pending_test = Some(id);
+        if config.preset == self.active_config.preset
+            && config.base_url.trim() == self.active_config.base_url.trim()
+            && config.api_key.trim() == self.active_config.api_key.trim()
+        {
+            self.active_probe = Some(id);
+        }
         self.connection_feedback = None;
         let event_tx = self.event_tx.clone();
         // Probe on a separate thread so testing stays instant even if chat is busy.
@@ -1368,6 +1810,9 @@ impl DesktopApp {
         }
         let id = self.alloc_id();
         self.pending_compatibility = Some(id);
+        if !self.active_config.preset.is_offline() {
+            self.active_probe = Some(id);
+        }
         self.compatibility_report = None;
         let config = self.active_config.clone();
         let event_tx = self.event_tx.clone();
@@ -1399,10 +1844,14 @@ impl DesktopApp {
     }
 
     fn show_boot_splash(&mut self, ui: &mut egui::Ui) {
+        let time = ui.input(|i| i.time);
         let progress = boot_progress(self.boot.started.elapsed());
-        if progress >= 1.0 {
-            self.boot.complete = true;
-            return;
+        if progress >= 1.0 && self.boot.exit_started.is_none() {
+            if self.reduce_motion {
+                self.boot.complete = true;
+                return;
+            }
+            self.boot.begin_exit();
         }
 
         let key_skip = ui.input_mut(|input| {
@@ -1410,79 +1859,210 @@ impl DesktopApp {
                 || input.consume_key(Modifiers::NONE, Key::Enter)
                 || input.consume_key(Modifiers::NONE, Key::Space)
         });
-        let pointer_skip = ui.input(|input| input.pointer.primary_clicked());
+        let (pointer_clicked, pointer_pos) =
+            ui.input(|input| (input.pointer.primary_clicked(), input.pointer.interact_pos()));
+
+        if key_skip {
+            if self.reduce_motion {
+                self.boot.complete = true;
+                return;
+            }
+            self.boot.begin_exit();
+        }
+        if pointer_clicked {
+            if let Some(origin) = pointer_pos {
+                self.boot.ripples.push(SonarRipple {
+                    origin,
+                    spawned: Instant::now(),
+                });
+            }
+            if self.reduce_motion {
+                self.boot.complete = true;
+                return;
+            }
+            self.boot.begin_exit();
+        }
+
+        let exit_t = if self.reduce_motion {
+            0.0
+        } else {
+            ease_out_cubic(self.boot.exit_progress())
+        };
+        if self.boot.exit_started.is_some() && self.boot.exit_progress() >= 1.0 {
+            self.boot.complete = true;
+            return;
+        }
+        let fade = (1.0 - exit_t).clamp(0.0, 1.0);
+        let scale = lerp_f32(1.0, 0.94, exit_t);
+
         let background = ui.max_rect();
+        let bg_alpha = (fade * 255.0).round() as u8;
         ui.painter().rect_filled(
             background,
             CornerRadius::same(0),
-            BG_OBSIDIAN,
+            Color32::from_rgba_unmultiplied(BG_CANVAS.r(), BG_CANVAS.g(), BG_CANVAS.b(), bg_alpha),
         );
 
-        let mut skip_clicked = false;
-        ui.vertical_centered(|ui| {
-            let top_pad = (ui.available_height() - 300.0).max(24.0) * 0.35;
-            ui.add_space(top_pad);
-            let (emblem_rect, _) =
-                ui.allocate_exact_size(Vec2::splat(100.0), Sense::hover());
-            let pulse = 0.65 + 0.35 * (progress * TAU * 4.0).sin();
-            paint_core_emblem_animated(
-                ui.painter(),
-                emblem_rect.center(),
-                38.0,
-                true,
-                progress * TAU * 2.0,
-                pulse,
-            );
-            ui.add_space(18.0);
-            ui.label(
-                RichText::new("J.A.R.V.I.S.")
-                    .size(25.0)
-                    .strong()
-                    .color(TEXT_PRIMARY),
-            );
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new(boot_status(progress))
-                    .size(13.0)
-                    .color(TEXT_SECONDARY),
-            );
-            ui.add_space(20.0);
-            let (bar_rect, _) =
-                ui.allocate_exact_size(Vec2::new(280.0, 6.0), Sense::hover());
-            ui.painter().rect_filled(
-                bar_rect,
-                CornerRadius::same(3),
-                BG_SURFACE_ELEVATED,
-            );
-            if progress > 0.0 {
-                let fill_width = (bar_rect.width() * progress).max(2.0).min(bar_rect.width());
-                let fill = Rect::from_min_size(
-                    bar_rect.min,
-                    Vec2::new(fill_width, bar_rect.height()),
-                );
-                ui.painter().rect_filled(
-                    fill,
-                    CornerRadius::same(3),
-                    ACCENT_CYAN,
-                );
-            }
-            ui.add_space(18.0);
-            let skip_button = egui::Button::new(
-                RichText::new("Skip").size(11.5).color(TEXT_SECONDARY),
+        // Smooth subtle cursor pull/tilt on the rotating core rings.
+        let target_offset = if self.reduce_motion {
+            Vec2::ZERO
+        } else if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
+            let delta = pos - background.center();
+            Vec2::new(
+                (delta.x / (background.width().max(1.0) * 0.5)).clamp(-1.0, 1.0) * 10.0,
+                (delta.y / (background.height().max(1.0) * 0.5)).clamp(-1.0, 1.0) * 8.0,
             )
-            .fill(BG_SURFACE)
-            .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
-            .corner_radius(CornerRadius::same(8))
-            .min_size(Vec2::new(64.0, 26.0));
-            if ui.add(skip_button).clicked() {
-                skip_clicked = true;
+        } else {
+            Vec2::ZERO
+        };
+        self.boot.cursor_offset = Vec2::new(
+            lerp_f32(self.boot.cursor_offset.x, target_offset.x, 0.14),
+            lerp_f32(self.boot.cursor_offset.y, target_offset.y, 0.14),
+        );
+
+        // Expanding sonar ripples on click.
+        self.boot
+            .ripples
+            .retain(|ripple| ripple.spawned.elapsed() < RIPPLE_DURATION);
+        if !self.reduce_motion {
+            for ripple in &self.boot.ripples {
+                let rt = (ripple.spawned.elapsed().as_secs_f32()
+                    / RIPPLE_DURATION.as_secs_f32())
+                .clamp(0.0, 1.0);
+                let eased = ease_out_cubic(rt);
+                let radius = 12.0 + eased * 180.0;
+                let alpha = ((1.0 - eased) * 0.55 * fade).clamp(0.0, 1.0);
+                ui.painter().circle_stroke(
+                    ripple.origin,
+                    radius,
+                    Stroke::new(1.8 * (1.0 - eased * 0.5), ACCENT_CYAN.gamma_multiply(alpha)),
+                );
+                if rt > 0.12 {
+                    ui.painter().circle_stroke(
+                        ripple.origin,
+                        radius * 0.62,
+                        Stroke::new(1.0, ACCENT_BLUE.gamma_multiply(alpha * 0.65)),
+                    );
+                }
             }
-        });
+        }
+
+        let painter = ui.painter().clone();
+        let center = pos2(
+            background.center().x + self.boot.cursor_offset.x,
+            background.center().y - 68.0 * scale + self.boot.cursor_offset.y,
+        );
+        let core_radius = 52.0 * scale;
+        let rot = if self.reduce_motion {
+            0.0
+        } else {
+            time as f32 * 0.9
+        };
+        let pulse = if self.reduce_motion {
+            1.0
+        } else {
+            0.78 + 0.22 * (time as f32 * 3.0).sin()
+        };
+
+        // Layered rotating navy rings and radial ticks.
+        paint_boot_rings(
+            &painter,
+            center,
+            core_radius,
+            self.boot.cursor_offset,
+            rot,
+            pulse * fade,
+        );
+        paint_core_emblem_animated(&painter, center, core_radius * 0.66, true, rot * 1.15, pulse * fade);
+
+        // Title and phased typewriter boot log.
+        let title_pos = pos2(background.center().x, center.y + core_radius + 44.0 * scale);
+        painter.text(
+            title_pos,
+            Align2::CENTER_CENTER,
+            "J.A.R.V.I.S.",
+            FontId::proportional(24.0 * scale),
+            TEXT_PRIMARY.gamma_multiply(fade),
+        );
+
+        let log_top = title_pos.y + 30.0 * scale;
+        let log_left = background.center().x - 148.0;
+        let phase_count = BOOT_PHASES.len();
+        let phase_span = 1.0 / phase_count as f32;
+        let shimmer_phase = if self.reduce_motion {
+            0.5
+        } else {
+            (time as f32 * 1.25).rem_euclid(1.4)
+        };
+        for (idx, (tag, desc)) in BOOT_PHASES.iter().enumerate() {
+            let phase_start = idx as f32 * phase_span;
+            let phase_local = ((progress - phase_start) / phase_span).clamp(0.0, 1.0);
+            if phase_local <= 0.0 && idx > 0 {
+                continue;
+            }
+            let row_y = log_top + idx as f32 * 21.0 * scale;
+            let full_line = format!("[{tag}] {desc}");
+            let is_done = progress >= (idx + 1) as f32 * phase_span;
+            let visible_chars = if is_done || self.reduce_motion {
+                full_line.chars().count()
+            } else {
+                ((full_line.chars().count() as f32) * ease_out_cubic(phase_local))
+                    .ceil()
+                    .max(1.0) as usize
+            };
+            let shown: String = full_line.chars().take(visible_chars).collect();
+            let line_pos = pos2(log_left, row_y);
+
+            if is_done {
+                painter.text(
+                    line_pos,
+                    Align2::LEFT_CENTER,
+                    format!("{shown}  ✓"),
+                    FontId::monospace(12.0),
+                    lerp_color(TEXT_SECONDARY, SUCCESS_DOT, 0.45).gamma_multiply(fade),
+                );
+            } else {
+                paint_shimmer_text(
+                    &painter,
+                    line_pos,
+                    &shown,
+                    FontId::monospace(12.0),
+                    TEXT_SECONDARY.gamma_multiply(fade),
+                    ACCENT_CYAN.gamma_multiply(fade),
+                    shimmer_phase,
+                    self.reduce_motion,
+                );
+            }
+        }
+
+        // Progress bar with moving highlight sweep.
+        let bar_y = log_top + phase_count as f32 * 21.0 * scale + 18.0;
+        let bar_rect = Rect::from_center_size(pos2(background.center().x, bar_y), Vec2::new(296.0 * scale, 5.0));
+        painter.rect_filled(bar_rect, CornerRadius::same(3), BG_SURFACE.gamma_multiply(fade));
+        if progress > 0.0 {
+            let fill_w = (bar_rect.width() * progress).clamp(2.0, bar_rect.width());
+            let fill = Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, bar_rect.height()));
+            painter.rect_filled(fill, CornerRadius::same(3), ACCENT_BLUE.gamma_multiply(fade));
+            if !self.reduce_motion {
+                let sweep_x = fill.left() + fill.width() * (time as f32 * 0.9).rem_euclid(1.0);
+                let hl = Rect::from_center_size(
+                    pos2(sweep_x, fill.center().y),
+                    Vec2::new(34.0_f32.min(fill.width()), fill.height()),
+                );
+                painter.rect_filled(hl, CornerRadius::same(3), ACCENT_CYAN.gamma_multiply(0.75 * fade));
+            }
+        }
+
+        // Subtle skip hint.
+        painter.text(
+            pos2(background.center().x, bar_y + 24.0),
+            Align2::CENTER_CENTER,
+            "Click or press Enter / Esc to enter workspace",
+            FontId::proportional(11.0),
+            TEXT_DIM.gamma_multiply(fade),
+        );
 
         ui.ctx().request_repaint();
-        if key_skip || pointer_skip || skip_clicked {
-            self.boot.complete = true;
-        }
     }
 
     fn show_sidebar(&mut self, ui: &mut egui::Ui) {
@@ -1492,20 +2072,12 @@ impl DesktopApp {
             ui.spacing_mut().item_spacing.x = 10.0;
             let (emblem_rect, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
             paint_core_emblem(ui.painter(), emblem_rect.center(), 13.5, true);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.label(
-                    RichText::new("J.A.R.V.I.S.")
-                        .size(16.0)
-                        .strong()
-                        .color(TEXT_PRIMARY),
-                );
-                ui.label(
-                    RichText::new("local assistant")
-                        .size(10.5)
-                        .color(TEXT_DIM),
-                );
-            });
+            ui.label(
+                RichText::new("J.A.R.V.I.S.")
+                    .size(16.0)
+                    .strong()
+                    .color(TEXT_PRIMARY),
+            );
         });
 
         ui.add_space(22.0);
@@ -1519,13 +2091,13 @@ impl DesktopApp {
 
         self.nav_item(ui, Tab::Assistant, "Assistant", None);
         ui.add_space(2.0);
-        self.nav_item(ui, Tab::Coding, "Coding", None);
+        self.nav_item(ui, Tab::Coding, "Code", None);
         ui.add_space(2.0);
         self.nav_item(ui, Tab::Memory, "Memory", None);
         ui.add_space(2.0);
         self.nav_item(ui, Tab::Skills, "Skills", None);
         ui.add_space(2.0);
-        self.nav_item(ui, Tab::Connections, "Connections", None);
+        self.nav_item(ui, Tab::Connections, "Providers", None);
 
         // Compact bottom connection footer showing active provider and model.
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
@@ -1546,22 +2118,29 @@ impl DesktopApp {
     }
 
     fn show_sidebar_connection_footer(&self, ui: &mut egui::Ui) -> bool {
-        let is_offline = self.active_config.preset.is_offline();
-        let dot_color = if is_offline { ACCENT_CYAN } else { SUCCESS_DOT };
+        let (status, dot_color) = self.connection_status();
+        let pulse = if self.reduce_motion {
+            0.55
+        } else {
+            let t = ui.input(|i| i.time) as f32;
+            0.35 + 0.65 * (0.5 + 0.5 * (t * 2.1).sin())
+        };
         let provider_text = if self.pending_swap.is_some() {
             "Reconnecting...".to_owned()
         } else {
             truncate_with_ellipsis(self.active_config.preset.short_label(), 22)
         };
-        let model_text = if is_offline {
-            "local echo · no network".to_owned()
+        let model_label = resolve_active_model_label(
+            &self.active_config,
+            self.detected_model.as_deref(),
+        );
+        let model_text = if self.pending_swap.is_none()
+            && !self.active_config.preset.is_offline()
+            && self.models_verified != Some(true)
+        {
+            status.to_owned()
         } else {
-            let m = self.active_config.model.trim();
-            if m.is_empty() {
-                "server default model".to_owned()
-            } else {
-                truncate_with_ellipsis(m, 24)
-            }
+            truncate_with_ellipsis(&model_label, 24)
         };
 
         let width = ui.available_width();
@@ -1580,8 +2159,11 @@ impl DesktopApp {
             .rect(rect, CornerRadius::same(10), bg, Stroke::new(1.0, border), StrokeKind::Inside);
 
         let dot_center = pos2(rect.left() + 14.0, rect.top() + 17.0);
-        ui.painter()
-            .circle_filled(dot_center, 6.0, dot_color.gamma_multiply(0.18));
+        ui.painter().circle_filled(
+            dot_center,
+            4.5 + pulse * 1.4,
+            dot_color.gamma_multiply(0.16 + 0.14 * pulse),
+        );
         ui.painter().circle_filled(dot_center, 3.0, dot_color);
 
         ui.painter().text(
@@ -1600,7 +2182,7 @@ impl DesktopApp {
         );
 
         response
-            .on_hover_text("Click to configure connections")
+            .on_hover_text(format!("{status} · {model_label}\nClick to configure providers"))
             .clicked()
     }
 
@@ -1676,32 +2258,24 @@ impl DesktopApp {
     }
 
     fn show_topbar(&mut self, ui: &mut egui::Ui) {
-        let (title, subtitle) = match self.tab {
-            Tab::Assistant => ("Assistant", self.status_detail.clone()),
-            Tab::Coding => ("Coding", "Language-aware coding workspace".to_owned()),
-            Tab::Memory => ("Memory", "Obsidian vault note context".to_owned()),
-            Tab::Skills => ("Skills", "Model compatibility checker".to_owned()),
-            Tab::Connections => (
-                "Connections",
-                "Configure any OpenAI-compatible HTTP endpoint".to_owned(),
-            ),
+        let title = match self.tab {
+            Tab::Assistant => "Assistant",
+            Tab::Coding => "Code",
+            Tab::Memory => "Memory",
+            Tab::Skills => "Skills",
+            Tab::Connections => "Providers",
         };
 
         ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.label(
-                    RichText::new(title)
-                        .size(19.0)
-                        .strong()
-                        .color(TEXT_PRIMARY),
-                );
-                ui.label(RichText::new(&subtitle).size(11.5).color(TEXT_DIM));
-            });
+            ui.label(
+                RichText::new(title)
+                    .size(19.0)
+                    .strong()
+                    .color(TEXT_PRIMARY),
+            );
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if self.tab == Tab::Assistant {
-                    ui.add_space(6.0);
                     let thinking_label = if self.active_config.thinking {
                         "Thinking: On"
                     } else {
@@ -1728,21 +2302,18 @@ impl DesktopApp {
                     {
                         self.toggle_thinking();
                     }
-                }
-                if self.show_status_pill(ui) {
-                    self.tab = Tab::Connections;
-                }
-                if self.tab == Tab::Assistant && !self.messages.is_empty() {
-                    ui.add_space(6.0);
-                    let clear_btn = egui::Button::new(
-                        RichText::new("Clear").size(12.0).color(TEXT_SECONDARY),
-                    )
-                    .fill(BG_SURFACE)
-                    .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
-                    .corner_radius(CornerRadius::same(8))
-                    .min_size(Vec2::new(58.0, 27.0));
-                    if ui.add(clear_btn).clicked() {
-                        self.clear_chat();
+                    if !self.messages.is_empty() {
+                        ui.add_space(6.0);
+                        let clear_btn = egui::Button::new(
+                            RichText::new("Clear").size(12.0).color(TEXT_SECONDARY),
+                        )
+                        .fill(BG_SURFACE)
+                        .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
+                        .corner_radius(CornerRadius::same(8))
+                        .min_size(Vec2::new(58.0, 27.0));
+                        if ui.add(clear_btn).clicked() {
+                            self.clear_chat();
+                        }
                     }
                 }
             });
@@ -1757,52 +2328,13 @@ impl DesktopApp {
         ui.add_space(1.0);
     }
 
-    fn show_status_pill(&self, ui: &mut egui::Ui) -> bool {
-        let is_offline = self.active_config.preset.is_offline();
-        let (dot_color, bg, border, fg) = if is_offline {
-            (ACCENT_CYAN, ACCENT_BG_SOFT, ACCENT_BORDER_SOFT, ACCENT_TEXT)
-        } else {
-            (SUCCESS_DOT, SUCCESS_BG, SUCCESS_BORDER, SUCCESS_TEXT)
-        };
-        let text = if self.pending_swap.is_some() {
-            "Reconnecting...".to_owned()
-        } else {
-            self.status_label.clone()
-        };
-
-        let response = Frame::new()
-            .fill(bg)
-            .stroke(Stroke::new(1.0, border))
-            .corner_radius(CornerRadius::same(16))
-            .inner_margin(Margin::symmetric(11, 5))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                    ui.painter()
-                        .circle_filled(dot_rect.center(), 4.0, dot_color.gamma_multiply(0.22));
-                    ui.painter()
-                        .circle_filled(dot_rect.center(), 2.5, dot_color);
-                    ui.label(RichText::new(text).size(11.5).color(fg));
-                });
-            })
-            .response;
-
-        response
-            .interact(Sense::click())
-            .on_hover_text("Click to manage provider connections")
-            .clicked()
-    }
-
     fn show_assistant(&mut self, ui: &mut egui::Ui) {
         let is_empty_state = !has_user_turn(&self.messages) && self.pending_chat.is_none();
         let is_busy = self.active_stream.is_some() || self.pending_chat.is_some() || self.pending_swap.is_some();
-        let footer_reserve = if self.input_error.is_some() {
-            126.0
-        } else {
-            106.0
-        };
-        let scroll_height = (ui.available_height() - footer_reserve).max(160.0);
+        // Reserve the measured footer, including wrapped drafts and validation errors.
+        let footer_id = ui.scope_id().with("composer_height");
+        let footer_height = ui.data(|d| d.get_temp::<f32>(footer_id)).unwrap_or(84.0);
+        let scroll_height = (ui.available_height() - footer_height - 16.0).max(100.0);
         let latest_user_idx = latest_user_message_index(&self.messages);
         let latest_reply_idx = latest_assistant_or_error_index(&self.messages);
 
@@ -1848,6 +2380,24 @@ impl DesktopApp {
                                 } else {
                                     None
                                 };
+                                let enter_t = if self.reduce_motion {
+                                    1.0
+                                } else {
+                                    self.message_entered_at
+                                        .get(index)
+                                        .map(|at| {
+                                            ease_out_cubic(
+                                                (at.elapsed().as_secs_f32()
+                                                    / MESSAGE_ENTER_DURATION.as_secs_f32())
+                                                .clamp(0.0, 1.0),
+                                            )
+                                        })
+                                        .unwrap_or(1.0)
+                                };
+                                if enter_t < 1.0 {
+                                    ui.add_space((1.0 - enter_t) * 10.0);
+                                    ui.set_opacity(enter_t);
+                                }
                                 match show_message_bubble_rich(
                                     ui,
                                     message,
@@ -1876,6 +2426,9 @@ impl DesktopApp {
                                         edit_prompt = Some(message.content.clone());
                                     }
                                 }
+                                if enter_t < 1.0 {
+                                    ui.set_opacity(1.0);
+                                }
                                 if let Some(metadata) = self
                                     .message_metadata
                                     .get(index)
@@ -1889,9 +2442,25 @@ impl DesktopApp {
                             if self.active_target() == Some(RequestTarget::Assistant)
                                 && self.stream_text.trim().is_empty()
                             {
-                                show_thinking_bubble(ui);
+                                let (elapsed, stalled) = self
+                                    .active_stream
+                                    .as_ref()
+                                    .map(|s| (s.started.elapsed(), is_stalled(s.last_progress.elapsed())))
+                                    .unwrap_or((Duration::ZERO, false));
+                                show_thinking_bubble_animated(
+                                    ui,
+                                    "Thinking",
+                                    elapsed,
+                                    stalled,
+                                    self.reduce_motion,
+                                );
                                 ui.add_space(14.0);
                             } else if self.active_target() == Some(RequestTarget::Assistant) {
+                                let (elapsed, stalled) = self
+                                    .active_stream
+                                    .as_ref()
+                                    .map(|s| (s.started.elapsed(), is_stalled(s.last_progress.elapsed())))
+                                    .unwrap_or((Duration::ZERO, false));
                                 let streaming_message = DisplayMessage {
                                     role: MessageRole::Assistant,
                                     content: self.stream_text.clone(),
@@ -1923,10 +2492,28 @@ impl DesktopApp {
                                     }
                                     BubbleAction::Retry | BubbleAction::Edit => {}
                                 }
+                                show_stream_status_line(
+                                    ui,
+                                    "Streaming",
+                                    elapsed,
+                                    stalled,
+                                    self.reduce_motion,
+                                );
                                 ui.add_space(14.0);
                             } else if self.pending_chat.is_some() {
-                                show_thinking_bubble(ui);
+                                show_thinking_bubble_animated(
+                                    ui,
+                                    "Connecting",
+                                    Duration::ZERO,
+                                    false,
+                                    self.reduce_motion,
+                                );
                                 ui.add_space(14.0);
+                            } else if let Some(badge) = &self.completion_badge {
+                                if badge.target == RequestTarget::Assistant {
+                                    show_completion_badge(ui, badge.elapsed_ms, badge.finished_at);
+                                    ui.add_space(10.0);
+                                }
                             }
 
                             let bottom_rect = ui.allocate_space(Vec2::new(0.0, 4.0)).1;
@@ -1992,7 +2579,11 @@ impl DesktopApp {
         }
 
         ui.add_space(8.0);
-        self.show_composer(ui);
+        let height = self.show_composer(ui);
+        if (height - footer_height).abs() > 0.5 {
+            ui.data_mut(|d| d.insert_temp(footer_id, height));
+            ui.ctx().request_discard("composer height changed");
+        }
     }
 
     fn show_empty_state(&self, ui: &mut egui::Ui, column_width: f32) -> Option<&'static str> {
@@ -2009,10 +2600,13 @@ impl DesktopApp {
                     .color(TEXT_PRIMARY),
             );
             ui.add_space(4.0);
-            let subtitle = if self.active_config.preset.is_offline() {
+            let (status, _) = self.connection_status();
+            let subtitle = if self.pending_swap.is_some() {
+                status.to_owned()
+            } else if self.active_config.preset.is_offline() {
                 "Running in Offline Echo mode — local responses, no network needed.".to_owned()
             } else {
-                format!("Connected to {}", self.status_label)
+                format!("{} · {status}", self.status_label)
             };
             ui.label(RichText::new(subtitle).size(13.0).color(TEXT_SECONDARY));
 
@@ -2041,7 +2635,62 @@ impl DesktopApp {
         clicked
     }
 
-    fn show_composer(&mut self, ui: &mut egui::Ui) {
+    fn show_composer_footer(&mut self, ui: &mut egui::Ui, project: bool) {
+        let model = resolve_active_model_label(&self.active_config, self.detected_model.as_deref());
+        let (status, dot) = self.connection_status();
+        let label = if self.pending_swap.is_some() {
+            status
+        } else if self.active_config.preset.is_offline() {
+            "Offline Echo"
+        } else if self.active_config.model.trim().is_empty() && self.detected_model.is_none() {
+            "Server default"
+        } else {
+            &model
+        };
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            for (key, hint) in [("Enter", "to send"), ("Shift+Enter", "for newline")] {
+                Frame::new()
+                    .fill(BG_PANEL)
+                    .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
+                    .corner_radius(CornerRadius::same(5))
+                    .inner_margin(Margin::symmetric(5, 2))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(key).size(10.5).color(TEXT_SECONDARY));
+                    });
+                ui.label(RichText::new(hint).size(11.0).color(TEXT_DIM));
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if project {
+                    if ui.link("Clear").clicked() {
+                        self.clear_coding();
+                    }
+                    ui.add_space(6.0);
+                } else if !self.input.is_empty() {
+                    ui.label(
+                        RichText::new(format_char_count(&self.input))
+                            .size(11.0)
+                            .color(TEXT_DIM),
+                    );
+                    ui.add_space(6.0);
+                }
+                let tip = if project && self.active_config.preset.is_offline() {
+                    "Offline Echo · project tools disabled".to_owned()
+                } else {
+                    format!("{model} · {status}")
+                };
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(6.0), Sense::hover());
+                ui.painter().circle_filled(rect.center(), 2.5, dot);
+                ui.add(
+                    egui::Label::new(RichText::new(label).size(11.0).color(TEXT_SECONDARY))
+                        .truncate(),
+                )
+                .on_hover_text(tip);
+            });
+        });
+    }
+
+    fn show_composer(&mut self, ui: &mut egui::Ui) -> f32 {
         let total_width = ui.available_width();
         let column_width = total_width.min(CHAT_COLUMN_MAX_WIDTH);
         let side_pad = ((total_width - column_width) * 0.5).max(0.0);
@@ -2076,12 +2725,16 @@ impl DesktopApp {
                         ui.add_space(4.0);
                     }
 
-                    let inner_width = column_width - 24.0;
                     let send_width = 88.0;
-                    let text_width = (inner_width - send_width - 12.0).max(140.0);
-
-                    let border_stroke = if had_focus {
-                        Stroke::new(1.0, ACCENT_CYAN)
+                    let border_stroke = if is_busy {
+                        let pulse = if self.reduce_motion {
+                            0.6
+                        } else {
+                            0.45 + 0.55 * (0.5 + 0.5 * (ui.input(|i| i.time) as f32 * 3.0).sin())
+                        };
+                        Stroke::new(1.0, lerp_color(ACCENT_BLUE, ACCENT_CYAN, pulse))
+                    } else if had_focus {
+                        Stroke::new(1.0, ACCENT_BLUE)
                     } else {
                         Stroke::new(1.0, BORDER_STRONG)
                     };
@@ -2090,22 +2743,41 @@ impl DesktopApp {
                         .fill(BG_COMPOSER)
                         .stroke(border_stroke)
                         .corner_radius(CornerRadius::same(14))
-                        .inner_margin(Margin::symmetric(12, 9))
+                        .inner_margin(Margin::symmetric(14, 10))
                         .show(ui, |ui| {
-                            let mut send_action = SendButtonAction::None;
-                            ui.with_layout(Layout::left_to_right(Align::Max), |ui| {
-                                ui.spacing_mut().item_spacing.x = 10.0;
-                                let edit = egui::TextEdit::multiline(&mut self.input)
-                                    .id(composer_id)
-                                    .frame(Frame::NONE)
-                                    .margin(Margin::symmetric(2, 7))
-                                    .desired_rows(1)
-                                    .desired_width(text_width)
-                                    .hint_text(
-                                        RichText::new("Message J.A.R.V.I.S...")
-                                            .color(TEXT_DIM),
-                                    );
-                                let input_response = ui.add(edit);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 12.0;
+                                let width = ui.available_width() - send_width - ui.spacing().item_spacing.x;
+                                let input_response = ui.allocate_ui_with_layout(
+                                    Vec2::new(width, 112.0),
+                                    Layout::top_down(Align::Min),
+                                    |ui| {
+                                        egui::ScrollArea::vertical()
+                                            .id_salt("composer_scroll")
+                                            .min_scrolled_height(32.0)
+                                            .max_height(112.0)
+                                            .auto_shrink([false, true])
+                                            .show(ui, |ui| {
+                                                ui.add(
+                                                    egui::TextEdit::multiline(&mut self.input)
+                                                        .id(composer_id)
+                                                        .frame(Frame::NONE)
+                                                        .align(Align2::LEFT_CENTER)
+                                                        .min_size(Vec2::new(0.0, 32.0))
+                                                        .font(FontId::proportional(14.0))
+                                                        .desired_rows(1)
+                                                        .desired_width(f32::INFINITY)
+                                                        .hint_text(
+                                                            RichText::new("Message J.A.R.V.I.S...")
+                                                                .size(14.0)
+                                                                .extra_letter_spacing(0.0)
+                                                                .color(TEXT_DIM),
+                                                        ),
+                                                )
+                                            })
+                                            .inner
+                                    },
+                                ).inner;
                                 if self.focus_composer {
                                     input_response.request_focus();
                                     self.focus_composer = false;
@@ -2114,39 +2786,11 @@ impl DesktopApp {
                                     self.input_error = None;
                                 }
 
-                                send_action = show_send_button(ui, is_busy, send_width);
-                            });
-                            send_action
+                                show_send_button(ui, is_busy, send_width)
+                            }).inner
                         });
 
-                    if had_focus {
-                        // Subtle outer cyan glow ring around the focused composer card.
-                        let glow_rect = frame_response.response.rect.expand(2.0);
-                        ui.painter().rect_stroke(
-                            glow_rect,
-                            CornerRadius::same(16),
-                            Stroke::new(2.5, ACCENT_CYAN.gamma_multiply(0.18)),
-                            StrokeKind::Outside,
-                        );
-                    }
-
-                    ui.add_space(7.0);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("Enter to send · Shift+Enter for newline")
-                                .size(11.0)
-                                .color(TEXT_DIM),
-                        );
-                        if !self.input.is_empty() {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(
-                                    RichText::new(format_char_count(&self.input))
-                                        .size(11.0)
-                                        .color(TEXT_DIM),
-                                );
-                            });
-                        }
-                    });
+                    self.show_composer_footer(ui, false);
 
                     let send_requested = matches!(frame_response.inner, SendButtonAction::Send)
                         || send_from_enter;
@@ -2157,613 +2801,1042 @@ impl DesktopApp {
                     }
                 },
             );
+        }).response.rect.height()
+    }
+
+    fn show_code_output(&mut self, ui: &mut egui::Ui, column_width: f32, project: bool) {
+        let is_busy = self.active_stream.is_some() || self.pending_swap.is_some();
+        let coding_active = self.active_target() == Some(RequestTarget::Coding);
+        let latest_user_idx = latest_user_message_index(&self.coding_messages);
+        let latest_reply_idx = latest_assistant_or_error_index(&self.coding_messages);
+        let max_bubble_width = (column_width * 0.88).clamp(240.0, 700.0);
+        let mut copy_message = None;
+        let mut copy_code_clicked = None;
+        let mut retry_prompt = None;
+        let mut edit_prompt = None;
+        let copied_code_id = self.copied_code.map(|(id, _)| id);
+        for (index, message) in self.coding_messages.iter().enumerate() {
+            let is_copied = self
+                .coding
+                .copied
+                .map(|(copied_idx, _)| copied_idx == index)
+                .unwrap_or(false);
+            let can_edit = !is_busy && latest_user_idx == Some(index);
+            let retry_candidate = if !is_busy && latest_reply_idx == Some(index) {
+                previous_user_prompt(&self.coding_messages, index)
+            } else {
+                None
+            };
+            match show_message_bubble_rich(
+                ui,
+                message,
+                max_bubble_width,
+                is_copied,
+                can_edit,
+                retry_candidate.is_some(),
+                1_000_000 + index + 1,
+                copied_code_id,
+                false,
+            ) {
+                BubbleAction::None => {}
+                BubbleAction::Copy => {
+                    copy_message = Some((index, message.content.clone()));
+                }
+                BubbleAction::CopyCode { scope, block, code } => {
+                    let copy_id = scope.saturating_mul(1000).saturating_add(block);
+                    copy_code_clicked = Some((copy_id, code));
+                }
+                BubbleAction::Retry => {
+                    retry_prompt = retry_candidate;
+                }
+                BubbleAction::Edit => {
+                    edit_prompt = Some(message.content.clone());
+                }
+            }
+            if let Some(metadata) = self
+                .coding_metadata
+                .get(index)
+                .and_then(|metadata| metadata.as_deref())
+            {
+                ui.label(RichText::new(metadata).size(10.5).color(TEXT_DIM));
+            }
+            if project {
+                for timeline in self.project.timelines.iter().filter(|t| t.anchor == index) {
+                    show_timeline(ui, timeline, self.reduce_motion);
+                }
+                if let Some(session) = &mut self.project.session {
+                    if session.timeline.anchor == index {
+                        if let Some(approve) =
+                            show_timeline(ui, &session.timeline, self.reduce_motion)
+                        {
+                            session.decide(approve);
+                        }
+                    }
+                }
+            }
+            ui.add_space(12.0);
+        }
+        let waiting = self.project.session.as_ref().is_some_and(|s| !s.thinking());
+        let structured =
+            self.project.session.is_some() && self.stream_text.trim_start().starts_with(['{', '`']);
+        if waiting {
+            // The live tool row owns the progress display while the model is idle.
+        } else if coding_active && (self.stream_text.trim().is_empty() || structured) {
+            let (elapsed, stalled) = self
+                .active_stream
+                .as_ref()
+                .map(|s| (s.started.elapsed(), is_stalled(s.last_progress.elapsed())))
+                .unwrap_or((Duration::ZERO, false));
+            show_thinking_bubble_animated(ui, "Thinking", elapsed, stalled, self.reduce_motion);
+        } else if coding_active {
+            let streaming_message = DisplayMessage {
+                role: MessageRole::Assistant,
+                content: self.stream_text.clone(),
+                timestamp: current_timestamp_utc(),
+            };
+            match show_message_bubble_rich(
+                ui,
+                &streaming_message,
+                max_bubble_width,
+                false,
+                false,
+                false,
+                usize::MAX - 1,
+                copied_code_id,
+                true,
+            ) {
+                BubbleAction::None => {}
+                BubbleAction::Copy => {
+                    copy_message = Some((usize::MAX, streaming_message.content));
+                }
+                BubbleAction::CopyCode { scope, block, code } => {
+                    let copy_id = scope.saturating_mul(1000).saturating_add(block);
+                    copy_code_clicked = Some((copy_id, code));
+                }
+                BubbleAction::Retry | BubbleAction::Edit => {}
+            }
+        } else if self.coding_messages.is_empty() {
+            ui.label(
+                RichText::new(if project {
+                    "Ask about this project or describe a change. Edits and commands need your approval."
+                } else {
+                    "Load or paste code, choose a task, then Run."
+                })
+                    .size(12.0)
+                    .color(TEXT_DIM),
+            );
+        }
+
+        if let Some((index, text)) = copy_message {
+            ui.ctx().copy_text(text);
+            self.coding.copied = Some((index, Instant::now()));
+        }
+        if let Some((id, text)) = copy_code_clicked {
+            ui.ctx().copy_text(text);
+            self.copied_code = Some((id, Instant::now()));
+        }
+        if let Some(badge) = &self.completion_badge {
+            if badge.target == RequestTarget::Coding {
+                show_completion_badge(ui, badge.elapsed_ms, badge.finished_at);
+            }
+        }
+        if project {
+            if let Some(prompt) = retry_prompt.or(edit_prompt) {
+                self.project.draft = prompt;
+            }
+        } else {
+            if let Some(prompt) = retry_prompt {
+                self.invalidate_active_stream();
+                self.coding.prompt = prompt;
+            }
+            if let Some(prompt) = edit_prompt {
+                self.invalidate_active_stream();
+                self.coding.instruction = prompt;
+            }
+        }
+    }
+
+    fn show_project_controls(&mut self, ui: &mut egui::Ui) {
+        let busy = self.active_stream.is_some() || self.pending_swap.is_some();
+        ui.add_enabled_ui(!busy, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                Frame::new()
+                    .fill(BG_INPUT_WELL)
+                    .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
+                    .corner_radius(CornerRadius::same(18))
+                    .inner_margin(Margin::same(3))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        ui.spacing_mut().button_padding = Vec2::new(12.0, 4.0);
+                        for (snippet, label) in [(false, "Agent"), (true, "Snippet")] {
+                            let selected = self.project.single_file == snippet;
+                            let pill = egui::Button::new(RichText::new(label).size(12.0).color(
+                                if selected {
+                                    TEXT_PRIMARY
+                                } else {
+                                    TEXT_SECONDARY
+                                },
+                            ))
+                            .fill(if selected {
+                                BG_NAV_ACTIVE
+                            } else {
+                                Color32::TRANSPARENT
+                            })
+                            .stroke(if selected {
+                                Stroke::new(1.0, ACCENT_BORDER_SOFT)
+                            } else {
+                                Stroke::NONE
+                            })
+                            .corner_radius(CornerRadius::same(14))
+                            .min_size(Vec2::new(76.0, 26.0));
+                            if ui.add(pill).clicked() {
+                                self.project.single_file = snippet;
+                            }
+                        }
+                    });
+                if !self.project.single_file {
+                    ui.label(RichText::new("Max turns").size(12.0).color(TEXT_SECONDARY));
+                    ui.add(egui::DragValue::new(&mut self.project.limit).range(1..=20));
+                    if let Some(s) = &self.project.session {
+                        ui.label(
+                            RichText::new(format!("Turn {}/{}", s.turn, s.limit))
+                                .color(ACCENT_CYAN),
+                        );
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Project").size(12.0).color(TEXT_SECONDARY));
+                let loaded = self.project.root.is_some();
+                let width = ui.available_width() - 92.0;
+                ui.add_enabled(
+                    !loaded,
+                    egui::TextEdit::singleline(&mut self.project.folder)
+                        .hint_text("Enter a local project folder")
+                        .margin(Margin::symmetric(10, 7))
+                        .desired_width(width),
+                );
+                if ui
+                    .add_sized(
+                        [80.0, 32.0],
+                        egui::Button::new(if loaded { "Close" } else { "Open" }),
+                    )
+                    .clicked()
+                {
+                    self.project.error = None;
+                    if loaded {
+                        self.project = ProjectWorkspace {
+                            single_file: self.project.single_file,
+                            limit: self.project.limit,
+                            ..Default::default()
+                        };
+                    } else {
+                        let path = PathBuf::from(self.project.folder.trim().trim_matches('"'));
+                        match ProjectRoot::open(&path) {
+                            Ok(root) => {
+                                self.project.folder = path.display().to_string();
+                                self.project.root = Some(root);
+                                self.project.single_file = false;
+                                self.project.history_start = self.coding_messages.len();
+                            }
+                            Err(e) => self.project.error = Some(e),
+                        }
+                    }
+                }
+            });
+        });
+        if let Some(error) = &self.project.error {
+            ui.label(RichText::new(error).color(ERROR_TEXT));
+        }
+    }
+
+    fn show_project_chat(&mut self, ui: &mut egui::Ui) {
+        let active = self.active_target() == Some(RequestTarget::Coding);
+        let busy = self.active_stream.is_some() || self.pending_swap.is_some();
+        let width = ui.available_width().min(CHAT_COLUMN_MAX_WIDTH);
+        let height = (ui.available_height() - 100.0).max(80.0);
+        egui::ScrollArea::vertical()
+            .id_salt("agent_transcript")
+            .auto_shrink([false, false])
+            .max_height(height)
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.add_space(((ui.available_width() - width) * 0.5).max(0.0));
+                    ui.vertical(|ui| {
+                        ui.set_width(width);
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        self.show_code_output(ui, width, true);
+                    });
+                });
+            });
+        let id = Id::unique("project_prompt");
+        let enter = !busy
+            && ui.memory(|m| m.has_focus(id))
+            && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+        ui.vertical_centered(|ui| {
+            ui.set_width(width);
+            let action = Frame::new()
+                .fill(BG_COMPOSER)
+                .stroke(Stroke::new(
+                    1.0,
+                    if active { ACCENT_BLUE } else { BORDER_STRONG },
+                ))
+                .corner_radius(CornerRadius::same(14))
+                .inner_margin(Margin::symmetric(12, 7))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let w = ui.available_width() - 88.0 - ui.spacing().item_spacing.x;
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(w, 40.0),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("project_draft")
+                                    .min_scrolled_height(40.0)
+                                    .max_height(40.0)
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::TextEdit::multiline(&mut self.project.draft)
+                                                .id(id)
+                                                .frame(Frame::NONE)
+                                                .font(FontId::proportional(14.0))
+                                                .align(Align2::LEFT_CENTER)
+                                                .desired_rows(1)
+                                                .min_size(Vec2::new(0.0, 40.0))
+                                                .desired_width(f32::INFINITY)
+                                                .hint_text("Ask J.A.R.V.I.S. about this project…"),
+                                        );
+                                    });
+                            },
+                        );
+                        ui.add_enabled_ui(!busy || active, |ui| show_send_button(ui, active, 88.0))
+                            .inner
+                    })
+                    .inner
+                })
+                .inner;
+            if matches!(action, SendButtonAction::Stop) {
+                self.cancel_active_stream();
+            } else if enter || matches!(action, SendButtonAction::Send) {
+                self.submit_project();
+                ui.memory_mut(|m| m.request_focus(id));
+            }
+            self.show_composer_footer(ui, true);
         });
     }
 
     fn show_coding(&mut self, ui: &mut egui::Ui) {
+        centered_column(ui, CHAT_COLUMN_MAX_WIDTH, |ui| {
+            ui.add_space(10.0);
+            self.show_project_controls(ui);
+            if self.project.single_file {
+                self.show_snippet(ui);
+            } else if self.project.root.is_some() {
+                self.show_project_chat(ui);
+            } else {
+                egui::ScrollArea::vertical().id_salt("project_welcome").show(ui, |ui| {
+                    ui.add_space(20.0);
+                    ui.label(RichText::new("Open a project to start").size(17.0).strong().color(TEXT_PRIMARY));
+                    ui.label(RichText::new("Enter a folder above to explore files and review proposed edits, or choose Snippet to work with pasted code.").size(13.0).color(TEXT_SECONDARY));
+                    if !self.coding_messages.is_empty() {
+                        ui.add_space(16.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Code history").strong());
+                            if ui.link("Clear").clicked() { self.clear_coding(); }
+                        });
+                        self.show_code_output(ui, ui.available_width(), true);
+                    }
+                });
+            }
+        });
+    }
+
+    fn show_snippet(&mut self, ui: &mut egui::Ui) {
         let is_busy = self.active_stream.is_some() || self.pending_swap.is_some();
         let coding_active = self.active_target() == Some(RequestTarget::Coding);
-        let total_width = ui.available_width();
-        let column_width = total_width.min(CHAT_COLUMN_MAX_WIDTH);
-        let side_pad = ((total_width - column_width) * 0.5).max(0.0);
+        egui::ScrollArea::vertical()
+            .id_salt("code_workspace_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let total_width = ui.available_width();
+                let column_width = total_width.min(CHAT_COLUMN_MAX_WIDTH);
+                let side_pad = ((total_width - column_width) * 0.5).max(0.0);
 
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            ui.add_space(side_pad);
-            ui.allocate_ui_with_layout(
-                Vec2::new(column_width, ui.available_height()),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    ui.add_space(10.0);
-                    ui.label(
-                        RichText::new("Coding workspace")
-                            .size(17.0)
-                            .strong()
-                            .color(TEXT_PRIMARY),
-                    );
-                    ui.label(
-                        RichText::new("Language-aware code context and streaming answers")
-                            .size(11.5)
-                            .color(TEXT_DIM),
-                    );
-                    ui.add_space(12.0);
-
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Language").size(11.5).color(TEXT_SECONDARY));
-                        let mut selected = self.coding.language;
-                        egui::ComboBox::from_id_salt("coding_language_selector")
-                            .selected_text(selected.label())
-                            .show_ui(ui, |ui| {
-                                for language in CodingLanguage::ALL {
-                                    ui.selectable_value(&mut selected, language, language.label());
-                                }
-                            });
-                        if selected != self.coding.language {
-                            self.coding.language = selected;
-                            self.coding.prompt.clear();
-                        }
-                    });
-                    ui.add_space(10.0);
-
-                    ui.label(RichText::new("Load a local file (256 KB max)").size(11.5).color(TEXT_SECONDARY));
-                    ui.add_space(4.0);
-                    let mut load_clicked = false;
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.coding.path)
-                                .desired_width((column_width - 100.0).max(180.0))
-                                .hint_text("C:/path/to/file.rs"),
-                        );
-                        if ui.button("Load").clicked() {
-                            load_clicked = true;
-                        }
-                    });
-                    if load_clicked {
-                        self.load_coding_file();
-                    }
-                    if let Some(error) = &self.coding.error {
-                        ui.add_space(4.0);
-                        ui.label(RichText::new(error).size(11.0).color(ERROR_TEXT));
-                    }
-                    ui.add_space(10.0);
-
-                    Frame::new()
-                        .fill(BG_INPUT_WELL)
-                        .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::symmetric(10, 8))
-                        .show(ui, |ui| {
-                            ui.add(
-                                egui::TextEdit::multiline(&mut self.coding.code)
-                                    .font(FontId::monospace(12.5))
-                                    .desired_rows(10)
-                                    .desired_width((column_width - 48.0).max(240.0))
-                                    .hint_text("Paste code or load a file above..."),
-                            );
-                        });
-                    ui.add_space(10.0);
-
-                    ui.label(RichText::new("Task instruction (optional)").size(11.5).color(TEXT_SECONDARY));
-                    ui.add_space(4.0);
-                    ui.add(
-                        egui::TextEdit::multiline(&mut self.coding.instruction)
-                            .desired_rows(2)
-                            .desired_width((column_width - 48.0).max(240.0))
-                            .hint_text("Add constraints, goals, or context..."),
-                    );
-                    ui.add_space(8.0);
-                    let mut prepare_action = None;
-                    ui.horizontal_wrapped(|ui| {
-                        for action in [
-                            CodingAction::Explain,
-                            CodingAction::FindBugs,
-                            CodingAction::Refactor,
-                            CodingAction::WriteTests,
-                        ] {
-                            if ui.button(action.label()).clicked() {
-                                prepare_action = Some(action);
-                            }
-                        }
-                    });
-                    if let Some(action) = prepare_action {
-                        self.prepare_coding_action(action);
-                    }
-                    if !self.coding.prompt.is_empty() {
-                        ui.add_space(8.0);
-                        ui.label(RichText::new("Prepared prompt").size(11.0).color(TEXT_DIM));
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&self.coding.prompt).size(11.5).color(TEXT_SECONDARY),
-                            )
-                            .wrap()
-                            .selectable(true),
-                        );
-                    }
-                    ui.add_space(10.0);
-
-                    let mut run_clicked = false;
-                    let mut stop_clicked = false;
-                    let mut copy_clicked = false;
-                    let mut clear_clicked = false;
-                    ui.horizontal(|ui| {
-                        if coding_active {
-                            if ui.button("Stop").clicked() {
-                                stop_clicked = true;
-                            }
-                        } else if ui
-                            .add_enabled(!is_busy, egui::Button::new("Run"))
-                            .clicked()
-                        {
-                            run_clicked = true;
-                        }
-                        if ui.button("Copy").clicked() {
-                            copy_clicked = true;
-                        }
-                        if ui.button("Clear").clicked() {
-                            clear_clicked = true;
-                        }
-                    });
-
-                    ui.add_space(12.0);
-                    ui.separator();
-                    ui.label(RichText::new("Output").size(13.0).strong().color(TEXT_PRIMARY));
-                    ui.add_space(6.0);
-                    let latest_user_idx = latest_user_message_index(&self.coding_messages);
-                    let latest_reply_idx = latest_assistant_or_error_index(&self.coding_messages);
-                    let max_bubble_width = (column_width * 0.88).clamp(240.0, 700.0);
-                    let mut copy_message = None;
-                    let mut copy_code_clicked = None;
-                    let mut retry_prompt = None;
-                    let mut edit_prompt = None;
-                    let copied_code_id = self.copied_code.map(|(id, _)| id);
-                    for (index, message) in self.coding_messages.iter().enumerate() {
-                        let is_copied = self
-                            .coding
-                            .copied
-                            .map(|(copied_idx, _)| copied_idx == index)
-                            .unwrap_or(false);
-                        let can_edit = !is_busy && latest_user_idx == Some(index);
-                        let retry_candidate = if !is_busy && latest_reply_idx == Some(index) {
-                            previous_user_prompt(&self.coding_messages, index)
-                        } else {
-                            None
-                        };
-                        match show_message_bubble_rich(
-                            ui,
-                            message,
-                            max_bubble_width,
-                            is_copied,
-                            can_edit,
-                            retry_candidate.is_some(),
-                            1_000_000 + index + 1,
-                            copied_code_id,
-                            false,
-                        ) {
-                            BubbleAction::None => {}
-                            BubbleAction::Copy => {
-                                copy_message = Some((index, message.content.clone()));
-                            }
-                            BubbleAction::CopyCode { scope, block, code } => {
-                                let copy_id = scope
-                                    .saturating_mul(1000)
-                                    .saturating_add(block);
-                                copy_code_clicked = Some((copy_id, code));
-                            }
-                            BubbleAction::Retry => {
-                                retry_prompt = retry_candidate;
-                            }
-                            BubbleAction::Edit => {
-                                edit_prompt = Some(message.content.clone());
-                            }
-                        }
-                        if let Some(metadata) = self
-                            .coding_metadata
-                            .get(index)
-                            .and_then(|metadata| metadata.as_deref())
-                        {
-                            ui.label(RichText::new(metadata).size(10.5).color(TEXT_DIM));
-                        }
-                        ui.add_space(10.0);
-                    }
-                    if coding_active && self.stream_text.trim().is_empty() {
-                        show_thinking_bubble(ui);
-                    } else if coding_active {
-                        let streaming_message = DisplayMessage {
-                            role: MessageRole::Assistant,
-                            content: self.stream_text.clone(),
-                            timestamp: current_timestamp_utc(),
-                        };
-                        match show_message_bubble_rich(
-                            ui,
-                            &streaming_message,
-                            max_bubble_width,
-                            false,
-                            false,
-                            false,
-                            usize::MAX - 1,
-                            copied_code_id,
-                            true,
-                        ) {
-                            BubbleAction::None => {}
-                            BubbleAction::Copy => {
-                                copy_message = Some((usize::MAX, streaming_message.content));
-                            }
-                            BubbleAction::CopyCode { scope, block, code } => {
-                                let copy_id = scope
-                                    .saturating_mul(1000)
-                                    .saturating_add(block);
-                                copy_code_clicked = Some((copy_id, code));
-                            }
-                            BubbleAction::Retry | BubbleAction::Edit => {}
-                        }
-                    } else if self.coding_messages.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.add_space(side_pad);
+                    ui.vertical(|ui| {
+                        ui.set_width(column_width);
+                        ui.add_space(16.0);
                         ui.label(
-                            RichText::new("Load or paste code, choose a task, then Run.")
-                                .size(12.0)
+                            RichText::new("Code workspace")
+                                .size(17.0)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new("Language-aware code context and streaming answers")
+                                .size(11.5)
                                 .color(TEXT_DIM),
                         );
-                    }
+                        ui.add_space(18.0);
 
-                    if let Some((index, text)) = copy_message {
-                        ui.ctx().copy_text(text);
-                        self.coding.copied = Some((index, Instant::now()));
-                    }
-                    if let Some((id, text)) = copy_code_clicked {
-                        ui.ctx().copy_text(text);
-                        self.copied_code = Some((id, Instant::now()));
-                    }
-                    if copy_clicked {
-                        let text = if !self.stream_text.is_empty() {
-                            self.stream_text.clone()
-                        } else {
-                            self.coding_messages
-                                .iter()
-                                .rev()
-                                .find(|message| message.role == MessageRole::Assistant)
-                                .map(|message| message.content.clone())
-                                .unwrap_or_default()
-                        };
-                        ui.ctx().copy_text(text);
-                        self.coding.copied = Some((usize::MAX, Instant::now()));
-                    }
-                    if let Some(prompt) = retry_prompt {
-                        self.invalidate_active_stream();
-                        self.coding.prompt = prompt;
-                    }
-                    if let Some(prompt) = edit_prompt {
-                        self.invalidate_active_stream();
-                        self.coding.instruction = prompt;
-                    }
-                    if stop_clicked {
-                        self.cancel_active_stream();
-                    }
-                    if run_clicked {
-                        self.submit_coding();
-                    }
-                    if clear_clicked {
-                        self.clear_coding();
-                    }
-                },
-            );
-        });
+                        // Language selector row with explicit spacing so label never overlaps dropdown.
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 12.0;
+                            ui.label(
+                                RichText::new("Language")
+                                    .size(12.0)
+                                    .color(TEXT_SECONDARY),
+                            );
+                            let mut selected = self.coding.language;
+                            egui::ComboBox::from_id_salt("coding_language_selector")
+                                .width(140.0)
+                                .selected_text(selected.label())
+                                .show_ui(ui, |ui| {
+                                    for language in CodingLanguage::ALL {
+                                        ui.selectable_value(
+                                            &mut selected,
+                                            language,
+                                            language.label(),
+                                        );
+                                    }
+                                });
+                            if selected != self.coding.language {
+                                self.coding.language = selected;
+                                self.coding.prompt.clear();
+                            }
+                        });
+                        ui.add_space(16.0);
+
+                        // File loader row.
+                        ui.label(
+                            RichText::new("Load a local file (256 KB max)")
+                                .size(12.0)
+                                .color(TEXT_SECONDARY),
+                        );
+                        let mut load_clicked = false;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.coding.path)
+                                    .desired_width(ui.available_width() - 72.0 - ui.spacing().item_spacing.x)
+                                    .margin(Margin::symmetric(10, 7))
+                                    .hint_text(if self.project.root.is_some() {
+                                        "Project-relative path, e.g. src/main.rs"
+                                    } else { "C:/path/to/file.rs" }),
+                            );
+                            let load_btn = egui::Button::new(
+                                RichText::new("Load").size(12.0).color(TEXT_PRIMARY),
+                            )
+                            .fill(BG_SURFACE)
+                            .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(Vec2::new(72.0, 32.0));
+                            if ui.add(load_btn).clicked() {
+                                load_clicked = true;
+                            }
+                        });
+                        if load_clicked {
+                            self.load_coding_file();
+                        }
+                        if let Some(error) = &self.coding.error {
+                            ui.add_space(6.0);
+                            ui.label(RichText::new(error).size(11.0).color(ERROR_TEXT));
+                        }
+                        ui.add_space(16.0);
+
+                        // Code editor with a single crisp border (no double nested border).
+                        ui.label(
+                            RichText::new("Code")
+                                .size(12.0)
+                                .color(TEXT_SECONDARY),
+                        );
+                        Frame::new()
+                            .fill(BG_INPUT_WELL)
+                            .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::symmetric(12, 10))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut self.coding.code)
+                                        .frame(Frame::NONE)
+                                        .font(FontId::monospace(12.5))
+                                        .desired_rows(10)
+                                        .desired_width(f32::INFINITY)
+                                        .hint_text("Paste code or load a file above..."),
+                                );
+                            });
+                        ui.add_space(16.0);
+
+                        // Task instruction input.
+                        ui.label(
+                            RichText::new("Task instruction (optional)")
+                                .size(12.0)
+                                .color(TEXT_SECONDARY),
+                        );
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.coding.instruction)
+                                .desired_rows(2)
+                                .desired_width(f32::INFINITY)
+                                .margin(Margin::symmetric(10, 8))
+                                .hint_text("Add constraints, goals, or context..."),
+                        );
+                        ui.add_space(14.0);
+
+                        // Task preset chips neatly grouped with comfortable spacing.
+                        let mut prepare_action = None;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(10.0, 8.0);
+                            for action in [
+                                CodingAction::Explain,
+                                CodingAction::FindBugs,
+                                CodingAction::Refactor,
+                                CodingAction::WriteTests,
+                            ] {
+                                let chip = egui::Button::new(
+                                    RichText::new(action.label())
+                                        .size(12.0)
+                                        .color(TEXT_SECONDARY),
+                                )
+                                .fill(BG_PANEL)
+                                .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
+                                .corner_radius(CornerRadius::same(8))
+                                .min_size(Vec2::new(92.0, 30.0));
+                                if ui.add(chip).clicked() {
+                                    prepare_action = Some(action);
+                                }
+                            }
+                        });
+                        if let Some(action) = prepare_action {
+                            self.prepare_coding_action(action);
+                        }
+                        if !self.coding.prompt.is_empty() {
+                            ui.add_space(12.0);
+                            ui.label(RichText::new("Prepared prompt").size(11.0).color(TEXT_DIM));
+                            ui.add_space(4.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&self.coding.prompt)
+                                        .size(11.5)
+                                        .color(TEXT_SECONDARY),
+                                )
+                                .wrap()
+                                .selectable(true),
+                            );
+                        }
+
+                        // Clear visual gap before primary action row.
+                        ui.add_space(18.0);
+                        let mut run_clicked = false;
+                        let mut stop_clicked = false;
+                        let mut copy_clicked = false;
+                        let mut clear_clicked = false;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            if coding_active {
+                                let stop_btn = egui::Button::new(
+                                    RichText::new("Stop")
+                                        .size(12.5)
+                                        .strong()
+                                        .color(ERROR_TEXT),
+                                )
+                                .fill(BG_ERROR_BUBBLE)
+                                .stroke(Stroke::new(1.0, STROKE_ERROR_BUBBLE))
+                                .corner_radius(CornerRadius::same(8))
+                                .min_size(Vec2::new(88.0, 34.0));
+                                if ui.add(stop_btn).clicked() {
+                                    stop_clicked = true;
+                                }
+                            } else {
+                                let run_btn = egui::Button::new(
+                                    RichText::new("Run")
+                                        .size(12.5)
+                                        .strong()
+                                        .color(Color32::from_rgb(245, 250, 255)),
+                                )
+                                .fill(ACCENT_BLUE)
+                                .stroke(Stroke::new(1.0, ACCENT_CYAN.gamma_multiply(0.5)))
+                                .corner_radius(CornerRadius::same(8))
+                                .min_size(Vec2::new(88.0, 34.0));
+                                if ui.add_enabled(!is_busy, run_btn).clicked() {
+                                    run_clicked = true;
+                                }
+                            }
+                            let copy_btn = egui::Button::new(
+                                RichText::new("Copy").size(12.0).color(TEXT_SECONDARY),
+                            )
+                            .fill(BG_SURFACE)
+                            .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(Vec2::new(76.0, 34.0));
+                            if ui.add(copy_btn).clicked() {
+                                copy_clicked = true;
+                            }
+                            let clear_btn = egui::Button::new(
+                                RichText::new("Clear").size(12.0).color(TEXT_SECONDARY),
+                            )
+                            .fill(BG_SURFACE)
+                            .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(Vec2::new(76.0, 34.0));
+                            if ui.add(clear_btn).clicked() {
+                                clear_clicked = true;
+                            }
+                        });
+
+                        ui.add_space(18.0);
+                        ui.separator();
+                        ui.add_space(10.0);
+                        ui.label(RichText::new("Output").size(13.0).strong().color(TEXT_PRIMARY));
+                        ui.add_space(8.0);
+                        self.show_code_output(ui, column_width, false);
+                        if copy_clicked {
+                            let text = if !self.stream_text.is_empty() {
+                                self.stream_text.clone()
+                            } else {
+                                self.coding_messages
+                                    .iter()
+                                    .rev()
+                                    .find(|message| message.role == MessageRole::Assistant)
+                                    .map(|message| message.content.clone())
+                                    .unwrap_or_default()
+                            };
+                            ui.ctx().copy_text(text);
+                            self.coding.copied = Some((usize::MAX, Instant::now()));
+                        }
+
+                        if stop_clicked {
+                            self.cancel_active_stream();
+                        }
+                        if run_clicked {
+                            self.submit_coding();
+                        }
+                        if clear_clicked {
+                            self.clear_coding();
+                        }
+                        ui.add_space(24.0);
+                    });
+                });
+            });
     }
 
     fn show_memory(&mut self, ui: &mut egui::Ui) {
-        let total_width = ui.available_width();
-        let column_width = total_width.min(CHAT_COLUMN_MAX_WIDTH);
-        let side_pad = ((total_width - column_width) * 0.5).max(0.0);
+        egui::ScrollArea::vertical()
+            .id_salt("memory_workspace_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| self.show_memory_form(ui));
+    }
 
+    fn show_memory_form(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(20.0);
+        centered_column(ui, SETTINGS_WIDTH, |ui| {
+            settings_card().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                self.show_vault_controls(ui);
+            });
+        });
+        ui.add_space(20.0);
+    }
+
+    fn show_vault_controls(&mut self, ui: &mut egui::Ui) {
+        ui.label(
+            RichText::new("Memory / Obsidian Vault")
+                .size(17.0)
+                .strong()
+                .color(TEXT_PRIMARY),
+        );
+        ui.label(
+            RichText::new(
+                "Bind reference notes to the current Assistant chat without showing them as bubbles.",
+            )
+            .size(11.5)
+            .color(TEXT_DIM),
+        );
+        let used = self
+            .memory
+            .context
+            .as_ref()
+            .map_or(0, |context| context.total_bytes);
+        let capacity = memory::MAX_CONTEXT_BYTES;
+        let usage = if used == 0 {
+            "0".to_owned()
+        } else if used < 11 {
+            "<0.01".to_owned()
+        } else if used < 1024 {
+            format!("{:.2}", used as f64 / 1024.0)
+        } else {
+            format!("{:.1}", used as f64 / 1024.0)
+        };
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            ui.add_space(side_pad);
-            ui.allocate_ui_with_layout(
-                Vec2::new(column_width, ui.available_height()),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    ui.add_space(10.0);
-                    ui.label(
-                        RichText::new("Memory / Obsidian Vault")
-                            .size(17.0)
-                            .strong()
-                            .color(TEXT_PRIMARY),
-                    );
-                    ui.label(
-                        RichText::new(
-                            "Bind reference notes to the current Assistant chat without showing them as bubbles.",
-                        )
-                        .size(11.5)
-                        .color(TEXT_DIM),
-                    );
-                    ui.add_space(12.0);
-                    ui.label(
-                        RichText::new("Obsidian Vault folder path")
-                            .size(11.5)
-                            .color(TEXT_SECONDARY),
-                    );
-                    ui.add_space(4.0);
-                    let mut scan_clicked = false;
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.memory.vault_path)
-                                .desired_width((column_width - 120.0).max(220.0))
-                                .hint_text("C:/Users/.../Documents/Obsidian/Vault"),
-                        );
-                        if ui.button("Scan vault").clicked() {
-                            scan_clicked = true;
-                        }
-                    });
-                    if scan_clicked {
-                        self.scan_memory_vault();
-                    }
-                    ui.label(
-                        RichText::new("Recursive .md scan · skips .obsidian/ and .trash/ · 32 KB/note, 64 KB total")
-                            .size(10.5)
-                            .color(TEXT_DIM),
-                    );
-                    if let Some(error) = &self.memory.error {
-                        ui.add_space(4.0);
-                        ui.label(RichText::new(error).size(11.0).color(ERROR_TEXT));
-                    }
-                    if let Some(status) = &self.memory.status {
-                        ui.add_space(4.0);
-                        ui.label(RichText::new(status).size(11.0).color(ACCENT_TEXT));
-                    }
+            ui.spacing_mut().item_spacing.x = 12.0;
+            ui.label(
+                RichText::new(format!("{usage} / {} KB bound", capacity / 1024))
+                    .size(11.5)
+                    .color(if used == 0 { TEXT_DIM } else { ACCENT_TEXT }),
+            );
+            let (track, _) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 5.0), Sense::hover());
+            ui.painter()
+                .rect_filled(track, CornerRadius::same(3), BG_INPUT_WELL);
+            if used > 0 {
+                let fraction = (used as f32 / capacity as f32).min(1.0);
+                let mut filled = track;
+                filled.set_width((track.width() * fraction).max(2.0));
+                ui.painter()
+                    .rect_filled(filled, CornerRadius::same(3), ACCENT_CYAN);
+            }
+        });
+        ui.add_space(12.0);
+        ui.label(
+            RichText::new("Obsidian Vault folder path")
+                .size(12.0)
+                .color(TEXT_SECONDARY),
+        );
+        let mut scan_clicked = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            ui.add(
+                egui::TextEdit::singleline(&mut self.memory.vault_path)
+                    .desired_width(ui.available_width() - 98.0 - ui.spacing().item_spacing.x)
+                    .margin(Margin::symmetric(10, 7))
+                    .hint_text("C:/Users/.../Documents/Obsidian/Vault"),
+            );
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("Scan vault").size(12.0))
+                        .min_size(Vec2::new(98.0, 32.0)),
+                )
+                .clicked()
+            {
+                scan_clicked = true;
+            }
+        });
+        if scan_clicked {
+            self.scan_memory_vault();
+        }
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(
+                "Recursive .md scan · skips .obsidian/ and .trash/ · 32 KB/note, 64 KB total",
+            )
+            .size(10.5)
+            .color(TEXT_DIM),
+        );
+        if let Some(error) = &self.memory.error {
+            ui.add_space(6.0);
+            ui.label(RichText::new(error).size(11.0).color(ERROR_TEXT));
+        }
+        if let Some(status) = &self.memory.status {
+            ui.add_space(6.0);
+            ui.label(RichText::new(status).size(11.0).color(ACCENT_TEXT));
+        }
 
-                    ui.add_space(12.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Search notes").size(11.5).color(TEXT_SECONDARY));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.memory.search)
-                                .desired_width(220.0)
-                                .hint_text("Filter by note name or path"),
-                        );
-                        ui.label(
-                            RichText::new(format!("{} note(s)", self.memory.notes.len()))
-                                .size(11.0)
-                                .color(TEXT_DIM),
-                        );
-                    });
-                    ui.add_space(4.0);
-                    let query = self.memory.search.to_lowercase();
-                    let mut toggled_note = None;
-                    egui::ScrollArea::vertical()
-                        .id_salt("memory_note_list")
-                        .max_height(220.0)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            let mut visible = 0usize;
-                            for note in self.memory.notes.iter().filter(|note| {
-                                query.is_empty()
-                                    || note.relative_path.to_lowercase().contains(&query)
-                            }) {
-                                visible += 1;
-                                let mut selected = self.memory.selected.contains(&note.path);
-                                let label = format!(
-                                    "{}  ·  {:.1} KB",
-                                    note.relative_path,
-                                    note.size_bytes as f64 / 1024.0
-                                );
-                                if ui.checkbox(&mut selected, label).changed() {
-                                    toggled_note = Some(note.path.clone());
-                                }
-                            }
-                            if visible == 0 {
-                                ui.label(
-                                    RichText::new("No notes found. Scan a vault or change the filter.")
-                                        .size(11.5)
-                                        .color(TEXT_DIM),
-                                );
-                            }
-                        });
-                    if let Some(path) = toggled_note {
-                        if let Some(index) = self
-                            .memory
-                            .selected
-                            .iter()
-                            .position(|selected| selected == &path)
-                        {
-                            self.memory.selected.remove(index);
-                        } else {
-                            self.memory.selected.push(path);
-                        }
-                    }
-
-                    ui.add_space(8.0);
-                    let mut bind_clicked = false;
-                    let mut clear_clicked = false;
-                    ui.horizontal(|ui| {
-                        if ui.button("Bind selected notes").clicked() {
-                            bind_clicked = true;
-                        }
-                        if ui.button("Clear bound context").clicked() {
-                            clear_clicked = true;
-                        }
-                    });
-                    if bind_clicked {
-                        self.bind_selected_notes();
-                    }
-                    if clear_clicked {
-                        self.clear_bound_notes();
-                    }
-
-                    ui.add_space(12.0);
-                    ui.label(
-                        RichText::new("Or attach a specific .md file")
-                            .size(11.5)
-                            .color(TEXT_SECONDARY),
-                    );
-                    ui.add_space(4.0);
-                    let mut attach_clicked = false;
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.memory.attach_path)
-                                .desired_width((column_width - 90.0).max(220.0))
-                                .hint_text("C:/path/to/note.md"),
-                        );
-                        if ui.button("Attach").clicked() {
-                            attach_clicked = true;
-                        }
-                    });
-                    if attach_clicked {
-                        self.attach_memory_note();
-                    }
-
-                    if let Some(context) = &self.memory.context {
-                        ui.add_space(12.0);
-                        ui.separator();
-                        ui.label(
-                            RichText::new(format!(
-                                "Bound context: {} note(s) · {} chars · {} bytes",
-                                context.blocks.len(),
-                                context.total_characters(),
-                                context.total_bytes
-                            ))
-                            .size(11.5)
-                            .color(ACCENT_TEXT),
-                        );
-                        for block in &context.blocks {
-                            ui.add_space(6.0);
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} · {} chars",
-                                    block.name, block.characters
-                                ))
-                                .size(11.0)
-                                .strong()
-                                .color(TEXT_SECONDARY),
-                            );
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(block.preview(140))
-                                        .size(11.0)
-                                        .color(TEXT_DIM),
-                                )
-                                .wrap(),
-                            );
-                        }
-                    }
-                },
+        ui.add_space(16.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            ui.label(
+                RichText::new("Search notes")
+                    .size(12.0)
+                    .color(TEXT_SECONDARY),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut self.memory.search)
+                    .desired_width((ui.available_width() - 100.0).min(320.0))
+                    .margin(Margin::symmetric(10, 6))
+                    .hint_text("Filter by note name or path"),
+            );
+            ui.label(
+                RichText::new(format!("{} note(s)", self.memory.notes.len()))
+                    .size(11.5)
+                    .color(TEXT_DIM),
             );
         });
+        ui.add_space(8.0);
+        let query = self.memory.search.to_lowercase();
+        let mut toggled_note = None;
+        egui::ScrollArea::vertical()
+            .id_salt("memory_note_list")
+            .max_height(220.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                let mut visible = 0usize;
+                for note in self.memory.notes.iter().filter(|note| {
+                    query.is_empty() || note.relative_path.to_lowercase().contains(&query)
+                }) {
+                    visible += 1;
+                    let mut selected = self.memory.selected.contains(&note.path);
+                    let label = format!(
+                        "{}  ·  {:.1} KB",
+                        note.relative_path,
+                        note.size_bytes as f64 / 1024.0
+                    );
+                    if ui.checkbox(&mut selected, label).changed() {
+                        toggled_note = Some(note.path.clone());
+                    }
+                }
+                if visible == 0 {
+                    ui.label(
+                        RichText::new("No notes found. Scan a vault or change the filter.")
+                            .size(11.5)
+                            .color(TEXT_DIM),
+                    );
+                }
+            });
+        if let Some(path) = toggled_note {
+            if let Some(index) = self
+                .memory
+                .selected
+                .iter()
+                .position(|selected| selected == &path)
+            {
+                self.memory.selected.remove(index);
+            } else {
+                self.memory.selected.push(path);
+            }
+        }
+
+        ui.add_space(14.0);
+        let mut bind_clicked = false;
+        let mut clear_clicked = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("Bind selected notes").size(12.0))
+                        .min_size(Vec2::new(146.0, 32.0)),
+                )
+                .clicked()
+            {
+                bind_clicked = true;
+            }
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("Clear bound context").size(12.0))
+                        .min_size(Vec2::new(146.0, 32.0)),
+                )
+                .clicked()
+            {
+                clear_clicked = true;
+            }
+        });
+        if bind_clicked {
+            self.bind_selected_notes();
+        }
+        if clear_clicked {
+            self.clear_bound_notes();
+        }
+
+        ui.add_space(16.0);
+        ui.label(
+            RichText::new("Or attach a specific .md file")
+                .size(12.0)
+                .color(TEXT_SECONDARY),
+        );
+        let mut attach_clicked = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            ui.add(
+                egui::TextEdit::singleline(&mut self.memory.attach_path)
+                    .desired_width(ui.available_width() - 76.0 - ui.spacing().item_spacing.x)
+                    .margin(Margin::symmetric(10, 7))
+                    .hint_text("C:/path/to/note.md"),
+            );
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("Attach").size(12.0))
+                        .min_size(Vec2::new(76.0, 32.0)),
+                )
+                .clicked()
+            {
+                attach_clicked = true;
+            }
+        });
+        if attach_clicked {
+            self.attach_memory_note();
+        }
+
+        if let Some(context) = &self.memory.context {
+            ui.add_space(12.0);
+            ui.separator();
+            ui.label(
+                RichText::new(format!(
+                    "Bound context: {} note(s) · {} chars · {} bytes",
+                    context.blocks.len(),
+                    context.total_characters(),
+                    context.total_bytes
+                ))
+                .size(11.5)
+                .color(ACCENT_TEXT),
+            );
+            for block in &context.blocks {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!("{} · {} chars", block.name, block.characters))
+                        .size(11.0)
+                        .strong()
+                        .color(TEXT_SECONDARY),
+                );
+                ui.add(
+                    egui::Label::new(RichText::new(block.preview(140)).size(11.0).color(TEXT_DIM))
+                        .wrap(),
+                );
+            }
+        }
     }
 
     fn show_skills(&mut self, ui: &mut egui::Ui) {
-        let total_width = ui.available_width();
-        let column_width = total_width.min(CHAT_COLUMN_MAX_WIDTH);
-        let side_pad = ((total_width - column_width) * 0.5).max(0.0);
+        egui::ScrollArea::vertical()
+            .id_salt("skills_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let total_width = ui.available_width();
+                let column_width = total_width.min(CHAT_COLUMN_MAX_WIDTH);
+                let side_pad = ((total_width - column_width) * 0.5).max(0.0);
 
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            ui.add_space(side_pad);
-            ui.allocate_ui_with_layout(
-                Vec2::new(column_width, ui.available_height()),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    ui.add_space(10.0);
-                    ui.label(
-                        RichText::new("Skills & Compatibility")
-                            .size(17.0)
-                            .strong()
-                            .color(TEXT_PRIMARY),
-                    );
-                    ui.label(
-                        RichText::new(
-                            "Built-in J.A.R.V.I.S. capabilities and lightweight active-provider probes.",
-                        )
-                        .size(11.5)
-                        .color(TEXT_DIM),
-                    );
-                    ui.add_space(12.0);
-                    let checking = self.pending_compatibility.is_some();
-                    let provider_busy = self.pending_swap.is_some();
-                    let mut check_clicked = false;
-                    ui.horizontal(|ui| {
-                        let button = egui::Button::new(if checking {
-                            "Checking..."
-                        } else {
-                            "Check Compatibility"
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.add_space(side_pad);
+                    ui.vertical(|ui| {
+                        ui.set_width(column_width);
+                        ui.add_space(16.0);
+
+                        // Section header row with right-aligned Check Compatibility button.
+                        let checking = self.pending_compatibility.is_some();
+                        let provider_busy = self.pending_swap.is_some();
+                        let mut check_clicked = false;
+                        ui.horizontal_top(|ui| {
+                            let heading_width = ui.available_width() - 188.0;
+                            ui.vertical(|ui| {
+                                ui.set_width(heading_width);
+                                ui.spacing_mut().item_spacing.y = 5.0;
+                                ui.label(
+                                    RichText::new("Skills & Compatibility")
+                                        .size(17.0)
+                                        .strong()
+                                        .color(TEXT_PRIMARY),
+                                );
+                                ui.label(
+                                    RichText::new(
+                                        "Built-in capabilities and active-provider probes. Probes run in the background.",
+                                    )
+                                    .size(11.5)
+                                    .color(TEXT_DIM),
+                                );
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let button = egui::Button::new(
+                                    RichText::new(if checking {
+                                        "Checking..."
+                                    } else {
+                                        "Check Compatibility"
+                                    })
+                                    .size(12.0)
+                                    .strong()
+                                    .color(if checking {
+                                        TEXT_SECONDARY
+                                    } else {
+                                        Color32::from_rgb(245, 250, 255)
+                                    }),
+                                )
+                                .fill(if checking { BG_SURFACE } else { ACCENT_BLUE })
+                                .stroke(Stroke::new(
+                                    1.0,
+                                    if checking {
+                                        BORDER_HAIRLINE
+                                    } else {
+                                        ACCENT_CYAN.gamma_multiply(0.5)
+                                    },
+                                ))
+                                .corner_radius(CornerRadius::same(8))
+                                .min_size(Vec2::new(146.0, 32.0));
+                                if ui.add_enabled(!checking && !provider_busy, button).clicked() {
+                                    check_clicked = true;
+                                }
+                                if checking {
+                                    ui.add(egui::Spinner::new().size(14.0).color(ACCENT_CYAN));
+                                }
+                            });
                         });
-                        if ui.add_enabled(!checking && !provider_busy, button).clicked() {
-                            check_clicked = true;
+                        if check_clicked {
+                            self.check_compatibility();
                         }
-                        if checking {
-                            ui.add(egui::Spinner::new().size(15.0).color(ACCENT_CYAN));
+
+                        ui.add_space(20.0);
+
+                        let report = self.compatibility_report.clone();
+                        let (models_status, models_explanation) = report
+                            .as_ref()
+                            .map(|report| {
+                                (report.models.status, report.models.explanation.clone())
+                            })
+                            .unwrap_or_else(|| {
+                                (
+                                    CompatibilityStatus::Untested,
+                                    "Run Check Compatibility to probe /v1/models.".to_owned(),
+                                )
+                            });
+                        show_skill_card(
+                            ui,
+                            "Provider /v1/models",
+                            "Active provider connectivity and model discovery.",
+                            models_status,
+                            &models_explanation,
+                        );
+
+                        for (name, description, probe) in BUILT_IN_SKILLS {
+                            let (status, explanation) = match probe {
+                                SkillProbe::Streaming => report
+                                    .as_ref()
+                                    .map(|report| {
+                                        (
+                                            report.streaming.status,
+                                            report.streaming.explanation.clone(),
+                                        )
+                                    })
+                                    .unwrap_or_else(|| {
+                                        (
+                                            CompatibilityStatus::Untested,
+                                            "Run Check Compatibility to test streaming deltas."
+                                                .to_owned(),
+                                        )
+                                    }),
+                                SkillProbe::Reasoning => report
+                                    .as_ref()
+                                    .map(|report| {
+                                        (
+                                            report.reasoning.status,
+                                            report.reasoning.explanation.clone(),
+                                        )
+                                    })
+                                    .unwrap_or_else(|| {
+                                        (
+                                            CompatibilityStatus::Untested,
+                                            "Run Check Compatibility to test thinking and reasoning_effort."
+                                                .to_owned(),
+                                        )
+                                    }),
+                                SkillProbe::Local(explanation) => {
+                                    (CompatibilityStatus::Supported, explanation.to_owned())
+                                }
+                            };
+                            show_skill_card(
+                                ui,
+                                name,
+                                description,
+                                status,
+                                &explanation,
+                            );
                         }
+                        ui.add_space(20.0);
                     });
-                    if check_clicked {
-                        self.check_compatibility();
-                    }
-                    ui.label(
-                        RichText::new("Probes run in the background and may take a few seconds.")
-                            .size(10.5)
-                            .color(TEXT_DIM),
-                    );
-                    ui.add_space(12.0);
-
-                    let report = self.compatibility_report.clone();
-                    let (models_status, models_explanation) = report
-                        .as_ref()
-                        .map(|report| {
-                            (
-                                report.models.status,
-                                report.models.explanation.clone(),
-                            )
-                        })
-                        .unwrap_or_else(|| {
-                            (
-                                CompatibilityStatus::Untested,
-                                "Run Check Compatibility to probe /v1/models.".to_owned(),
-                            )
-                        });
-                    show_skill_card(
-                        ui,
-                        "Provider /v1/models",
-                        "Active provider connectivity and model discovery.",
-                        models_status,
-                        &models_explanation,
-                    );
-
-                    for (name, description, probe) in BUILT_IN_SKILLS {
-                        let (status, explanation) = match probe {
-                            SkillProbe::Streaming => report
-                                .as_ref()
-                                .map(|report| {
-                                    (
-                                        report.streaming.status,
-                                        report.streaming.explanation.clone(),
-                                    )
-                                })
-                                .unwrap_or_else(|| {
-                                    (
-                                        CompatibilityStatus::Untested,
-                                        "Run Check Compatibility to test streaming deltas."
-                                            .to_owned(),
-                                    )
-                                }),
-                            SkillProbe::Reasoning => report
-                                .as_ref()
-                                .map(|report| {
-                                    (
-                                        report.reasoning.status,
-                                        report.reasoning.explanation.clone(),
-                                    )
-                                })
-                                .unwrap_or_else(|| {
-                                    (
-                                        CompatibilityStatus::Untested,
-                                        "Run Check Compatibility to test thinking and reasoning_effort."
-                                            .to_owned(),
-                                    )
-                                }),
-                            SkillProbe::Local(explanation) => {
-                                (CompatibilityStatus::Supported, explanation.to_owned())
-                            }
-                        };
-                        show_skill_card(ui, name, description, status, &explanation);
-                    }
-                },
-            );
-        });
+                });
+            });
     }
 
     fn show_connections(&mut self, ui: &mut egui::Ui) {
@@ -2772,34 +3845,16 @@ impl DesktopApp {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.add_space(20.0);
-                let total_width = ui.available_width();
-                let form_width = total_width.min(720.0);
-                let side_pad = ((total_width - form_width) * 0.5).max(0.0);
-
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    ui.add_space(side_pad);
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(form_width, ui.available_height()),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            self.show_connections_form(ui, form_width);
-                        },
-                    );
-                });
+                centered_column(ui, SETTINGS_WIDTH, |ui| self.show_connections_form(ui));
                 ui.add_space(20.0);
             });
     }
 
-    fn show_connections_form(&mut self, ui: &mut egui::Ui, form_width: f32) {
-        // Connection configuration card.
-        Frame::new()
-            .fill(BG_SURFACE)
-            .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
-            .corner_radius(CornerRadius::same(14))
-            .inner_margin(Margin::symmetric(24, 22))
+    fn show_connections_form(&mut self, ui: &mut egui::Ui) {
+        settings_card()
             .show(ui, |ui| {
-                ui.set_max_width(form_width);
+                let field_width = ui.available_width();
+                ui.set_min_width(field_width);
                 ui.label(
                     RichText::new("Provider Settings")
                         .size(15.5)
@@ -2821,7 +3876,7 @@ impl DesktopApp {
                 ui.add_space(4.0);
                 let mut selected = self.draft_config.preset;
                 egui::ComboBox::from_id_salt("provider_preset_combo")
-                    .width((form_width - 48.0).min(360.0))
+                    .width(field_width.min(360.0))
                     .selected_text(selected.label())
                     .show_ui(ui, |ui| {
                         for preset in ProviderPreset::ALL {
@@ -2834,7 +3889,6 @@ impl DesktopApp {
 
                 ui.add_space(14.0);
                 let is_offline = self.draft_config.preset.is_offline();
-                let field_width = (form_width - 48.0).max(200.0);
 
                 ui.add_enabled_ui(!is_offline, |ui| {
                     // Base URL.
@@ -2880,7 +3934,8 @@ impl DesktopApp {
                     );
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        let key_width = (field_width - 68.0).max(160.0);
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        let key_width = ui.available_width() - 68.0 - ui.spacing().item_spacing.x;
                         ui.add(
                             egui::TextEdit::singleline(&mut self.draft_config.api_key)
                                 .password(!self.reveal_api_key)
@@ -2896,7 +3951,7 @@ impl DesktopApp {
                                 )
                                 .fill(BG_SURFACE_ELEVATED)
                                 .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
-                                .min_size(Vec2::new(58.0, 32.0)),
+                                .min_size(Vec2::new(68.0, 32.0)),
                             )
                             .clicked()
                         {
@@ -2957,7 +4012,8 @@ impl DesktopApp {
                 }
 
                 ui.add_space(18.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
                     let swapping = self.pending_swap.is_some();
                     let apply_label = if swapping {
                         "Applying..."
@@ -2968,14 +4024,10 @@ impl DesktopApp {
                         RichText::new(apply_label)
                             .size(12.5)
                             .strong()
-                            .color(Color32::from_rgb(5, 16, 26)),
+                            .color(Color32::from_rgb(245, 250, 255)),
                     )
-                    .fill(if swapping {
-                        BG_SURFACE_ELEVATED
-                    } else {
-                        ACCENT_CYAN
-                    })
-                    .stroke(Stroke::NONE)
+                    .fill(if swapping { BG_SURFACE_ELEVATED } else { ACCENT_BLUE })
+                    .stroke(Stroke::new(1.0, ACCENT_CYAN.gamma_multiply(0.5)))
                     .corner_radius(CornerRadius::same(9))
                     .min_size(Vec2::new(148.0, 34.0));
                     if ui.add_enabled(!swapping, apply_btn).clicked() {
@@ -3065,37 +4117,33 @@ impl DesktopApp {
 
         ui.add_space(14.0);
 
-        // Active connection summary card.
+        // Active connection summary card (exact same width as Provider Settings card).
         Frame::new()
             .fill(BG_SURFACE)
             .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
             .corner_radius(CornerRadius::same(14))
-            .inner_margin(Margin::symmetric(24, 16))
+            .inner_margin(Margin::symmetric(24, 18))
             .show(ui, |ui| {
-                ui.set_max_width(form_width);
+                ui.set_min_width(ui.available_width());
                 ui.label(
                     RichText::new("Active Connection")
-                        .size(13.0)
+                        .size(13.5)
                         .strong()
                         .color(TEXT_PRIMARY),
                 );
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 ui.label(
                     RichText::new(format!("Provider: {}", self.active_config.preset.label()))
                         .size(12.0)
                         .color(TEXT_SECONDARY),
                 );
-                ui.label(
-                    RichText::new(format!("Status: {}", self.status_detail))
-                        .size(12.0)
-                        .color(TEXT_SECONDARY),
-                );
+                let (live_status, color) = self.connection_status();
+                ui.label(RichText::new(format!("Status: {live_status}")).size(12.0).color(color));
                 if !self.active_config.preset.is_offline() {
-                    let model_display = if self.active_config.model.trim().is_empty() {
-                        "server default"
-                    } else {
-                        self.active_config.model.trim()
-                    };
+                    let model_display = resolve_active_model_label(
+                        &self.active_config,
+                        self.detected_model.as_deref(),
+                    );
                     ui.label(
                         RichText::new(format!("Model: {model_display}"))
                             .size(12.0)
@@ -3113,6 +4161,147 @@ impl DesktopApp {
                 );
             });
     }
+}
+
+fn centered_column(ui: &mut egui::Ui, max_width: f32, contents: impl FnOnce(&mut egui::Ui)) {
+    let width = ui.available_width().min(max_width);
+    let inset = (ui.available_width() - width) * 0.5;
+    let height = ui.available_height();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.add_space(inset);
+        ui.allocate_ui_with_layout(
+            Vec2::new(width, height),
+            Layout::top_down(Align::Min),
+            |ui| {
+                ui.set_width(width);
+                ui.spacing_mut().item_spacing.x = 10.0;
+                contents(ui);
+            },
+        );
+    });
+}
+
+fn settings_card() -> Frame {
+    Frame::new()
+        .fill(BG_SURFACE)
+        .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin::symmetric(24, 22))
+}
+
+fn show_timeline(
+    ui: &mut egui::Ui,
+    timeline: &agent::Timeline,
+    reduce_motion: bool,
+) -> Option<bool> {
+    use agent::Status;
+    let mut decision = None;
+    for (index, row) in timeline.rows.iter().enumerate() {
+        ui.push_id(("agent_tool", timeline.anchor, index), |ui| {
+            let review = row.status == Status::Review;
+            let running = row.status == Status::Running;
+            let (state, color) = match row.status {
+                Status::Running => ("Running", ACCENT_CYAN),
+                Status::Review => ("Review", ACCENT_CYAN),
+                Status::Done => ("Done", SUCCESS_TEXT),
+                Status::Failed => ("Failed", ERROR_TEXT),
+                Status::Rejected => ("Rejected", WARN_COLOR),
+                Status::Cancelled => ("Stopped", TEXT_DIM),
+            };
+            let render = |ui: &mut egui::Ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(198.0)
+                    .min_scrolled_height(26.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        if review && row.output.starts_with("@@") {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            for line in row.output.lines() {
+                                let color = match line.chars().next() {
+                                    Some('+') => ACCENT_CYAN,
+                                    Some('-') => ERROR_TEXT,
+                                    _ => TEXT_DIM,
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(line).monospace().size(12.0).color(color),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        } else {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&row.output)
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(TEXT_SECONDARY),
+                                )
+                                .wrap()
+                                .selectable(true),
+                            );
+                        }
+                    });
+            };
+            if review {
+                Frame::new()
+                    .fill(BG_SURFACE)
+                    .stroke(Stroke::new(1.0, BORDER_STRONG))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::same(14))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label(
+                            RichText::new("Approval required")
+                                .size(11.5)
+                                .color(ACCENT_CYAN),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&row.label).monospace().color(TEXT_PRIMARY),
+                            )
+                            .wrap(),
+                        );
+                        render(ui);
+                        ui.horizontal(|ui| {
+                            if ui.button("Reject").clicked() {
+                                decision = Some(false);
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Approve").color(Color32::WHITE),
+                                    )
+                                    .fill(ACCENT_BLUE),
+                                )
+                                .clicked()
+                            {
+                                decision = Some(true);
+                            }
+                        });
+                    });
+            } else {
+                let summary = truncate_with_ellipsis(&row.label, 52);
+                let title = if running {
+                    summary
+                } else {
+                    format!(
+                        "{summary}  ·  {state}  ·  {:.1}s",
+                        row.elapsed.as_secs_f32()
+                    )
+                };
+                egui::CollapsingHeader::new(RichText::new(title).size(12.0).color(color))
+                    .id_salt("details")
+                    .default_open(running && row.label.starts_with("Run "))
+                    .show(ui, render);
+                if running {
+                    show_stream_status_line(ui, state, row.started.elapsed(), false, reduce_motion);
+                }
+            }
+        });
+    }
+    decision
 }
 
 fn compatibility_colors(status: CompatibilityStatus) -> (Color32, Color32, Color32) {
@@ -3137,39 +4326,74 @@ fn show_skill_card(
     status: CompatibilityStatus,
     explanation: &str,
 ) {
+    let pill_label = match status {
+        CompatibilityStatus::Unsupported => "Unavailable",
+        other => other.label(),
+    };
+    let (background, border, foreground) = compatibility_colors(status);
+
     Frame::new()
-        .fill(BG_SURFACE)
+        .fill(BG_PANEL)
         .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
         .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(12, 9))
+        .inner_margin(Margin::symmetric(16, 12))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(name).size(12.5).strong().color(TEXT_PRIMARY));
-                let (background, border, foreground) = compatibility_colors(status);
-                Frame::new()
-                    .fill(background)
-                    .stroke(Stroke::new(1.0, border))
-                    .corner_radius(CornerRadius::same(12))
-                    .inner_margin(Margin::symmetric(8, 3))
-                    .show(ui, |ui| {
-                        ui.label(RichText::new(status.label()).size(10.5).color(foreground));
-                    });
+            let inner_width = ui.available_width();
+            ui.set_min_width(inner_width);
+            ui.horizontal_top(|ui| {
+                // Left column: title + description + probe explanation.
+                let text_col_w = (inner_width - 120.0).max(140.0);
+                ui.vertical(|ui| {
+                    ui.set_width(text_col_w);
+                    ui.spacing_mut().item_spacing.y = 5.0;
+                    ui.label(RichText::new(name).size(13.0).strong().color(TEXT_PRIMARY));
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(description).size(11.5).color(TEXT_SECONDARY),
+                        )
+                        .wrap(),
+                    );
+                    ui.add(
+                        egui::Label::new(RichText::new(explanation).size(11.0).color(TEXT_DIM))
+                            .wrap(),
+                    );
+                });
+
+                // Right column: uniform aligned status pill.
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    Frame::new()
+                        .fill(background)
+                        .stroke(Stroke::new(1.0, border))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(Margin::symmetric(10, 4))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(pill_label).size(10.5).strong().color(foreground));
+                        });
+                });
             });
-            ui.add(
-                egui::Label::new(RichText::new(description).size(11.0).color(TEXT_DIM)).wrap(),
-            );
-            ui.add(
-                egui::Label::new(RichText::new(explanation).size(11.0).color(TEXT_SECONDARY))
-                    .wrap(),
-            );
         });
-    ui.add_space(8.0);
+    ui.add_space(10.0);
+}
+
+fn resolve_active_model_label(config: &ConnectionConfig, detected_model: Option<&str>) -> String {
+    if config.preset.is_offline() {
+        return "local echo · no network".to_owned();
+    }
+    let explicit = config.model.trim();
+    if !explicit.is_empty() {
+        return explicit.to_owned();
+    }
+    if let Some(detected) = detected_model.map(str::trim).filter(|m| !m.is_empty()) {
+        return detected.to_owned();
+    }
+    "No model reported".to_owned()
 }
 
 fn boot_progress(elapsed: Duration) -> f32 {
     (elapsed.as_secs_f32() / BOOT_DURATION.as_secs_f32()).clamp(0.0, 1.0)
 }
 
+#[cfg(test)]
 fn boot_status(progress: f32) -> &'static str {
     if progress < 0.34 {
         "Initializing core..."
@@ -3349,8 +4573,9 @@ fn show_content_segments(
                 ui.add(
                     egui::Label::new(
                         RichText::new(text)
-                            .size(13.5)
-                            .line_height(Some(20.5))
+                            .family(egui::FontFamily::Name("prose".into()))
+                            .size(14.0)
+                            .line_height(Some(21.5))
                             .color(text_color),
                     )
                     .wrap()
@@ -3631,7 +4856,13 @@ fn show_message_bubble_rich(
     action
 }
 
-fn show_thinking_bubble(ui: &mut egui::Ui) {
+fn show_thinking_bubble_animated(
+    ui: &mut egui::Ui,
+    verb: &str,
+    elapsed: Duration,
+    stalled: bool,
+    reduce_motion: bool,
+) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
         let (avatar_rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
@@ -3644,24 +4875,84 @@ fn show_thinking_bubble(ui: &mut egui::Ui) {
                     .strong()
                     .color(TEXT_PRIMARY),
             );
+            let border = if stalled {
+                Stroke::new(1.0, WARN_COLOR.gamma_multiply(0.55))
+            } else {
+                Stroke::new(1.0, STROKE_ASSISTANT_BUBBLE)
+            };
             Frame::new()
                 .fill(BG_ASSISTANT_BUBBLE)
-                .stroke(Stroke::new(1.0, STROKE_ASSISTANT_BUBBLE))
+                .stroke(border)
                 .corner_radius(CornerRadius::same(14))
                 .inner_margin(Margin::symmetric(16, 12))
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.add(egui::Spinner::new().size(13.0).color(ACCENT_CYAN));
-                        ui.label(
-                            RichText::new("Thinking...")
-                                .size(13.0)
-                                .italics()
-                                .color(TEXT_SECONDARY),
-                        );
-                    });
+                    show_stream_status_line(ui, verb, elapsed, stalled, reduce_motion);
                 });
         });
     });
+}
+
+fn show_stream_status_line(
+    ui: &mut egui::Ui,
+    verb: &str,
+    elapsed: Duration,
+    stalled: bool,
+    reduce_motion: bool,
+) {
+    let time = ui.input(|i| i.time);
+    let glyph = if reduce_motion {
+        SPINNER_GLYPHS[4]
+    } else {
+        SPINNER_GLYPHS[ping_pong_glyph_index(time, 0.11, SPINNER_GLYPHS.len())]
+    };
+    let base_color = if stalled { WARN_COLOR } else { TEXT_SECONDARY };
+    let shimmer_color = if stalled { WARN_COLOR } else { ACCENT_CYAN };
+    let phase = if reduce_motion {
+        0.5
+    } else {
+        (time as f32 * 0.95).rem_euclid(1.4)
+    };
+    let label = if stalled {
+        format!("{glyph} {verb} · slow")
+    } else {
+        format!("{glyph} {verb}")
+    };
+    let timer = format!("{:.1}s", elapsed.as_secs_f32());
+    let desired = Vec2::new((label.chars().count() as f32 * 8.2 + 52.0).max(120.0), 18.0);
+    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
+    paint_shimmer_text(
+        ui.painter(),
+        pos2(rect.left(), rect.center().y),
+        &label,
+        FontId::monospace(12.5),
+        base_color,
+        shimmer_color,
+        phase,
+        reduce_motion,
+    );
+    ui.painter().text(
+        pos2(rect.right(), rect.center().y),
+        Align2::RIGHT_CENTER,
+        timer,
+        FontId::monospace(11.0),
+        if stalled { WARN_COLOR } else { TEXT_DIM },
+    );
+}
+
+fn show_completion_badge(ui: &mut egui::Ui, elapsed_ms: u64, finished_at: Instant) {
+    let age = finished_at.elapsed().as_secs_f32();
+    let total = COMPLETION_BADGE_DURATION.as_secs_f32();
+    let fade = if age > total - 0.8 {
+        ((total - age) / 0.8).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let text = format!("✻ Done in {:.1}s", elapsed_ms as f64 / 1000.0);
+    ui.label(
+        RichText::new(text)
+            .size(11.0)
+            .color(SUCCESS_DOT.gamma_multiply(fade)),
+    );
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3672,9 +4963,10 @@ enum SendButtonAction {
 }
 
 fn show_send_button(ui: &mut egui::Ui, is_busy: bool, width: f32) -> SendButtonAction {
-    let (fill, text_color, label, action) = if is_busy {
+    let (base_fill, hover_fill, text_color, label, action) = if is_busy {
         (
             BG_ERROR_BUBBLE,
+            Color32::from_rgb(62, 26, 36),
             ERROR_TEXT,
             "Stop",
             SendButtonAction::Stop,
@@ -3682,25 +4974,117 @@ fn show_send_button(ui: &mut egui::Ui, is_busy: bool, width: f32) -> SendButtonA
     } else {
         (
             ACCENT_BLUE,
+            Color32::from_rgb(76, 148, 250),
             Color32::from_rgb(245, 251, 255),
             "Send",
             SendButtonAction::Send,
         )
     };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::click());
+    let hover_t = ui
+        .ctx()
+        .animate_bool_with_time(Id::unique("jarvis_send_hover"), response.hovered(), 0.14);
+    let press_t = ui
+        .ctx()
+        .animate_bool_with_time(Id::unique("jarvis_send_press"), response.is_pointer_button_down_on(), 0.08);
+    let fill = lerp_color(lerp_color(base_fill, hover_fill, hover_t), BG_PANEL, press_t * 0.28);
     let stroke = if is_busy {
         Stroke::new(1.0, STROKE_ERROR_BUBBLE)
     } else {
-        Stroke::new(1.0, ACCENT_CYAN.gamma_multiply(0.5))
+        Stroke::new(1.0, lerp_color(ACCENT_BLUE, ACCENT_CYAN, hover_t))
     };
-    let button = egui::Button::new(RichText::new(label).size(12.5).strong().color(text_color))
-        .fill(fill)
-        .stroke(stroke)
-        .corner_radius(CornerRadius::same(9))
-        .min_size(Vec2::new(width, 32.0));
-    if ui.add(button).clicked() {
+    ui.painter()
+        .rect(rect, CornerRadius::same(9), fill, stroke, StrokeKind::Inside);
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(12.5),
+        text_color,
+    );
+    if response.clicked() {
         action
     } else {
         SendButtonAction::None
+    }
+}
+
+fn paint_boot_rings(
+    painter: &Painter,
+    center: egui::Pos2,
+    radius: f32,
+    cursor_offset: Vec2,
+    rotation: f32,
+    alpha_scale: f32,
+) {
+    // Outer dashed navy ring with gentle parallax.
+    let outer_center = pos2(center.x - cursor_offset.x * 0.35, center.y - cursor_offset.y * 0.35);
+    let outer_r = radius * 1.45;
+    painter.circle_stroke(
+        outer_center,
+        outer_r,
+        Stroke::new(1.0, BORDER_HAIRLINE.gamma_multiply(0.85 * alpha_scale)),
+    );
+    let tick_count = 36usize;
+    for i in 0..tick_count {
+        let angle = rotation * -0.4 + (i as f32 / tick_count as f32) * TAU;
+        let is_major = i % 6 == 0;
+        let inner = outer_r - if is_major { 8.0 } else { 4.0 };
+        let p0 = pos2(outer_center.x + inner * angle.cos(), outer_center.y + inner * angle.sin());
+        let p1 = pos2(outer_center.x + outer_r * angle.cos(), outer_center.y + outer_r * angle.sin());
+        let stroke = if is_major {
+            Stroke::new(1.4, ACCENT_CYAN.gamma_multiply(0.55 * alpha_scale))
+        } else {
+            Stroke::new(1.0, BORDER_STRONG.gamma_multiply(0.5 * alpha_scale))
+        };
+        painter.line_segment([p0, p1], stroke);
+    }
+
+    // Mid rotating segmented arcs.
+    let mid_r = radius * 1.12;
+    painter.circle_stroke(
+        center,
+        mid_r,
+        Stroke::new(1.0, ACCENT_BORDER_SOFT.gamma_multiply(0.6 * alpha_scale)),
+    );
+    for i in 0..4 {
+        let start = rotation * 0.65 + i as f32 * (TAU * 0.25) + 0.14;
+        paint_arc(
+            painter,
+            center,
+            mid_r,
+            start,
+            start + TAU * 0.14,
+            16,
+            Stroke::new(1.8, ACCENT_BLUE.gamma_multiply(0.75 * alpha_scale)),
+        );
+    }
+}
+
+fn paint_shimmer_text(
+    painter: &Painter,
+    pos: egui::Pos2,
+    text: &str,
+    font: FontId,
+    base_color: Color32,
+    shimmer_color: Color32,
+    phase: f32,
+    reduce_motion: bool,
+) {
+    if reduce_motion {
+        painter.text(pos, Align2::LEFT_CENTER, text, font, base_color);
+        return;
+    }
+    let count = text.chars().count();
+    let mut x = pos.x;
+    for (idx, ch) in text.chars().enumerate() {
+        let intensity = shimmer_intensity(idx, count, phase);
+        let color = lerp_color(base_color, shimmer_color, intensity);
+        let galley = painter.layout_no_wrap(ch.to_string(), font.clone(), color);
+        let width = galley.size().x;
+        let height = galley.size().y;
+        painter.galley(pos2(x, pos.y - height * 0.5), galley, color);
+        x += width;
     }
 }
 
@@ -3899,6 +5283,14 @@ fn truncate_with_ellipsis(input: &str, max_chars: usize) -> String {
     }
 }
 
+impl Drop for DesktopApp {
+    fn drop(&mut self) {
+        if let Some(active) = &self.active_stream {
+            active.cancel.store(true, Ordering::Release);
+        }
+    }
+}
+
 impl eframe::App for DesktopApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_events(ui.ctx());
@@ -3956,14 +5348,22 @@ impl eframe::App for DesktopApp {
                 }
             });
 
-        if self.active_stream.is_some()
+        let active_anim = self.active_stream.is_some()
             || self.pending_chat.is_some()
             || self.pending_swap.is_some()
+            || self.active_probe.is_some()
             || self.pending_test.is_some()
             || self.pending_compatibility.is_some()
+            || self.completion_badge.is_some()
             || self.copied_message.is_some()
-        {
-            ui.ctx().request_repaint_after(REPAINT_INTERVAL);
+            || self.copied_code.is_some()
+            || self.message_entered_at.iter().any(|at| at.elapsed() < MESSAGE_ENTER_DURATION)
+            || self.coding_entered_at.iter().any(|at| at.elapsed() < MESSAGE_ENTER_DURATION);
+        if active_anim {
+            ui.ctx().request_repaint();
+        } else if !self.reduce_motion {
+            // Gentle low-rate repaint solely for the idle status dot breathing pulse.
+            ui.ctx().request_repaint_after(STATUS_PULSE_INTERVAL);
         }
     }
 }
@@ -4013,16 +5413,302 @@ mod tests {
         )
     }
 
+    #[cfg(windows)]
     #[test]
-    fn boot_progress_and_status_cover_the_five_second_launch() {
+    fn project_stream_requires_review_and_keeps_tool_data_out_of_history() {
+        let dir = TestDir::new();
+        let file = dir.0.join("example.rs");
+        std::fs::write(&file, "old").unwrap();
+        let history = dir.0.join("history.json");
+        let mut app = test_app_with_history(Some(history.clone()));
+        let (tx, rx) = mpsc::channel();
+        app.command_tx = tx;
+        app.active_config = ConnectionConfig::lm_studio_default();
+        app.project.folder = dir.0.display().to_string();
+        app.project.root = Some(ProjectRoot::open(&dir.0).unwrap());
+        app.project.draft = "Update example".into();
+        app.submit_project();
+        let ctx = egui::Context::default();
+        configure_theme(&ctx);
+        let send = |app: &mut DesktopApp, text: &str| {
+            let WorkerCommand::Chat {
+                request_id, target, ..
+            } = rx.try_recv().unwrap()
+            else {
+                panic!()
+            };
+            app.event_tx
+                .send(WorkerEvent::Delta {
+                    request_id,
+                    target,
+                    text: text.into(),
+                })
+                .unwrap();
+            app.event_tx
+                .send(WorkerEvent::Finished {
+                    request_id,
+                    target,
+                    elapsed_ms: 1,
+                    chars: text.len(),
+                })
+                .unwrap();
+            app.poll_events(&ctx);
+        };
+        let wait_for = |app: &mut DesktopApp, status| {
+            for _ in 0..500 {
+                app.poll_agent();
+                if app
+                    .project
+                    .session
+                    .as_ref()
+                    .unwrap()
+                    .timeline
+                    .rows
+                    .last()
+                    .unwrap()
+                    .status
+                    == status
+                {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            panic!("no tool progress");
+        };
+        send(
+            &mut app,
+            r#"{"tool":"propose_edit","path":"example.rs","old_text":"old","new_text":"new"}"#,
+        );
+        wait_for(&mut app, agent::Status::Review);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "old");
+        assert!(rx.try_recv().is_err());
+        for width in [476.0, 920.0] {
+            let mut frame = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(width, 400.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    app.show_coding(ui);
+                    assert!(ui.min_rect().width() <= width + 1.0, "{:?}", ui.min_rect());
+                    assert!(ui.min_rect().height() <= 401.0, "{:?}", ui.min_rect());
+                },
+            );
+            frame.textures_delta.clear();
+        }
+        app.project.session.as_mut().unwrap().decide(true);
+        wait_for(&mut app, agent::Status::Done);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "new");
+        send(
+            &mut app,
+            r#"{"tool":"run_command","program":"wc","args":["example.rs"]}"#,
+        );
+        wait_for(&mut app, agent::Status::Review);
+        app.project.session.as_mut().unwrap().decide(true);
+        wait_for(&mut app, agent::Status::Done);
+        send(&mut app, "Finished.");
+        assert!(app.project.session.is_none());
+        assert!(app.project.timelines[0].rows[1].output.contains("3 bytes"));
+        let saved = std::fs::read_to_string(history).unwrap();
+        assert!(saved.contains("Finished."));
+        assert!(!saved.contains("propose_edit") && !saved.contains("3 bytes"));
+        app.project.draft = "next".into();
+        app.submit_project();
+        send(
+            &mut app,
+            r#"{"tool":"run_command","program":"ls","args":[]}"#,
+        );
+        app.clear_coding();
+        assert!(app.project.session.is_none() && app.project.timelines.is_empty());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn active_status_requires_a_matching_models_probe() {
+        let mut app = test_app_with_history(None);
+        app.active_config = ConnectionConfig::lm_studio_default();
+        app.active_config.model = "override".into();
+        app.connection_feedback = Some(FeedbackState::Success("Settings applied".into()));
+        assert_eq!(app.connection_status(), ("Not probed", WARN_COLOR));
+        app.active_probe = Some(10);
+        app.record_models(9, Some(&["stale".into()]));
+        assert_eq!(app.connection_status().0, "Not probed");
+        assert!(app.detected_model.is_none());
+        app.record_models(10, Some(&[]));
+        assert_eq!(app.connection_status(), ("Connected", SUCCESS_DOT));
+        app.active_probe = Some(11);
+        app.record_models(11, None);
+        assert_eq!(app.connection_status(), ("Probe failed", WARN_COLOR));
+        app.pending_test = Some(12);
+        app.event_tx
+            .send(WorkerEvent::TestResult {
+                id: 12,
+                result: Ok(vec!["draft".into()]),
+            })
+            .unwrap();
+        app.poll_events(&egui::Context::default());
+        assert_eq!(app.connection_status().0, "Probe failed");
+        assert!(app.detected_model.is_none());
+    }
+
+    #[test]
+    fn desktop_layout_fits_narrow_and_wide_columns() {
+        let ctx = egui::Context::default();
+        configure_theme(&ctx);
+        let mut app = test_app_with_history(None);
+        for width in [476.0, 920.0] {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    pos2(0.0, 0.0),
+                    Vec2::new(width, 1400.0),
+                )),
+                ..Default::default()
+            };
+            for tab in [
+                Tab::Assistant,
+                Tab::Memory,
+                Tab::Coding,
+                Tab::Skills,
+                Tab::Connections,
+                Tab::Coding,
+            ] {
+                let mut output = ctx.run_ui(input.clone(), |ui| {
+                    match tab {
+                        Tab::Assistant => {
+                            app.show_composer(ui);
+                        }
+                        Tab::Memory => app.show_memory(ui),
+                        Tab::Coding => app.show_coding(ui),
+                        Tab::Skills => app.show_skills(ui),
+                        Tab::Connections => app.show_connections(ui),
+                    }
+                    assert!(ui.min_rect().width() <= width + 1.0, "{:?}", ui.min_rect());
+                });
+                output.textures_delta.clear();
+                if tab == Tab::Assistant {
+                    let center = |label: &str| {
+                        output
+                            .shapes
+                            .iter()
+                            .find_map(|shape| match &shape.shape {
+                                egui::Shape::Text(t) if t.galley.text() == label => {
+                                    Some(t.pos.y + t.galley.size().y * 0.5)
+                                }
+                                _ => None,
+                            })
+                            .unwrap()
+                    };
+                    assert!((center("Message J.A.R.V.I.S...") - center("Send")).abs() <= 1.0);
+                }
+                if tab == Tab::Coding {
+                    app.project.single_file = !app.project.single_file;
+                }
+                if matches!(tab, Tab::Connections | Tab::Memory) {
+                    let cards: Vec<_> = output
+                        .shapes
+                        .iter()
+                        .filter_map(|shape| match &shape.shape {
+                            egui::Shape::Rect(r)
+                                if r.fill == BG_SURFACE && r.rect.height() > 100.0 =>
+                            {
+                                Some(r.rect.x_range())
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(cards.len(), if tab == Tab::Memory { 1 } else { 2 });
+                    assert!((cards[0].span() - width.min(SETTINGS_WIDTH)).abs() <= 1.0);
+                    assert!(cards.iter().all(|card| card == &cards[0]));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn boot_progress_and_status_cover_the_launch() {
         assert_eq!(boot_progress(Duration::ZERO), 0.0);
-        assert!((boot_progress(Duration::from_millis(2500)) - 0.5).abs() < 0.001);
+        assert!((boot_progress(Duration::from_millis(2100)) - 0.5).abs() < 0.001);
         assert_eq!(boot_progress(BOOT_DURATION), 1.0);
         assert_eq!(boot_progress(Duration::from_secs(9)), 1.0);
         assert_eq!(boot_status(0.0), "Initializing core...");
         assert_eq!(boot_status(0.5), "Loading workspace...");
         assert_eq!(boot_status(1.0), "Ready");
         assert!(BootSplash::new().complete);
+    }
+
+    #[test]
+    fn animation_easing_and_lerp_helpers_clamp_cleanly() {
+        assert_eq!(ease_out_cubic(-1.0), 0.0);
+        assert_eq!(ease_out_cubic(0.0), 0.0);
+        assert_eq!(ease_out_cubic(1.0), 1.0);
+        assert_eq!(ease_out_cubic(2.0), 1.0);
+        assert!(ease_out_cubic(0.5) > 0.5);
+
+        assert_eq!(ease_in_out_cubic(0.0), 0.0);
+        assert!((ease_in_out_cubic(0.5) - 0.5).abs() < 0.001);
+        assert_eq!(ease_in_out_cubic(1.0), 1.0);
+
+        let black = Color32::from_rgb(0, 0, 0);
+        let white = Color32::from_rgb(200, 100, 50);
+        assert_eq!(lerp_color(black, white, 0.0), black);
+        assert_eq!(lerp_color(black, white, 1.0), white);
+        assert_eq!(lerp_color(black, white, 0.5), Color32::from_rgb(100, 50, 25));
+    }
+
+    #[test]
+    fn ping_pong_glyph_index_cycles_smoothly() {
+        let len = SPINNER_GLYPHS.len();
+        assert_eq!(ping_pong_glyph_index(0.0, 0.1, 0), 0);
+        assert_eq!(ping_pong_glyph_index(-1.0, 0.1, len), 0);
+        assert_eq!(ping_pong_glyph_index(0.0, 0.1, len), 0);
+        assert_eq!(ping_pong_glyph_index(0.55, 0.1, len), 5);
+        assert_eq!(ping_pong_glyph_index(1.05, 0.1, len), 0);
+        assert_eq!(SPINNER_GLYPHS[5], '✽');
+    }
+
+    #[test]
+    fn shimmer_intensity_peaks_near_wave_center() {
+        let peak = shimmer_intensity(5, 10, 0.75);
+        let edge = shimmer_intensity(0, 10, 0.75);
+        assert!(peak > edge);
+        assert!((0.0..=1.0).contains(&peak));
+        assert_eq!(shimmer_intensity(0, 0, 0.5), 0.0);
+    }
+
+    #[test]
+    fn reduce_motion_env_parser_accepts_truthy_values() {
+        for truthy in ["1", "true", "TRUE", " yes ", "On"] {
+            assert!(parse_reduce_motion(Some(truthy)), "expected true for {truthy}");
+        }
+        for falsy in ["", "0", "false", "no", "off"] {
+            assert!(!parse_reduce_motion(Some(falsy)), "expected false for {falsy}");
+        }
+        assert!(!parse_reduce_motion(None));
+    }
+
+    #[test]
+    fn stall_detector_triggers_at_threshold() {
+        assert!(!is_stalled(STALL_WARN_AFTER - Duration::from_millis(1)));
+        assert!(is_stalled(STALL_WARN_AFTER));
+    }
+
+    #[test]
+    fn resolve_active_model_label_prefers_explicit_then_detected() {
+        let mut cfg = ConnectionConfig::lm_studio_default();
+        assert_eq!(resolve_active_model_label(&cfg, None), "No model reported");
+        assert_eq!(
+            resolve_active_model_label(&cfg, Some("qwen2.5-coder")),
+            "qwen2.5-coder"
+        );
+        cfg.model = "explicit-override".to_owned();
+        assert_eq!(
+            resolve_active_model_label(&cfg, Some("qwen2.5-coder")),
+            "explicit-override"
+        );
+        assert_eq!(
+            resolve_active_model_label(&ConnectionConfig::offline(), Some("ignored")),
+            "local echo · no network"
+        );
     }
 
     #[test]
@@ -4261,9 +5947,12 @@ mod tests {
         assert_eq!(app.message_metadata.len(), app.messages.len());
         assert_eq!(app.coding_metadata.len(), app.coding_messages.len());
 
+        let now = Instant::now();
         app.active_stream = Some(ActiveStream {
             request_id: 42,
             target: RequestTarget::Coding,
+            started: now,
+            last_progress: now,
             cancel: Arc::new(AtomicBool::new(false)),
         });
         assert!(app.stream_matches(42, RequestTarget::Coding));
