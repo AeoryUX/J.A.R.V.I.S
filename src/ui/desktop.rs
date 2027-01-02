@@ -1097,12 +1097,7 @@ impl DesktopApp {
         } else {
             self.coding.prompt.clone()
         };
-        self.push_target_message(
-            RequestTarget::Coding,
-            MessageRole::User,
-            prompt.clone(),
-            None,
-        );
+        self.push_target_message(RequestTarget::Coding, MessageRole::User, prompt, None);
         let id = self.alloc_id();
         let cancel = Arc::new(AtomicBool::new(false));
         self.active_stream = Some(ActiveStream {
@@ -1111,10 +1106,17 @@ impl DesktopApp {
             cancel: cancel.clone(),
         });
         self.stream_text.clear();
+        // submit_coding has already pushed the current prompt onto
+        // coding_messages, so the replay includes this turn.
+        let mut request_messages = vec![Message::system(CODING_SYSTEM_PROMPT)];
+        request_messages.extend(capped_history_request_messages(
+            &self.coding_messages,
+            MAX_CODING_HISTORY_MESSAGES,
+        ));
         match self.command_tx.send(WorkerCommand::Chat {
             request_id: id,
             target: RequestTarget::Coding,
-            messages: vec![Message::user(prompt)],
+            messages: request_messages,
             cancel,
         }) {
             Ok(()) => {}
@@ -3743,13 +3745,24 @@ fn format_timestamp_utc(secs_since_epoch: u64) -> String {
 /// replayed to the model with each request (oldest beyond this are dropped).
 const MAX_HISTORY_MESSAGES: usize = 12;
 
+/// Coding prompts embed the full code snippet, so the replayed window is
+/// smaller to keep request sizes bounded.
+const MAX_CODING_HISTORY_MESSAGES: usize = 6;
+
+const CODING_SYSTEM_PROMPT: &str =
+    "You are J.A.R.V.I.S., a concise local coding assistant.";
+
 fn history_request_messages(messages: &[DisplayMessage]) -> Vec<Message> {
+    capped_history_request_messages(messages, MAX_HISTORY_MESSAGES)
+}
+
+fn capped_history_request_messages(messages: &[DisplayMessage], limit: usize) -> Vec<Message> {
     let kept: Vec<&DisplayMessage> = messages
         .iter()
         .filter(|message| matches!(message.role, MessageRole::User | MessageRole::Assistant))
         .collect();
     kept.iter()
-        .skip(kept.len().saturating_sub(MAX_HISTORY_MESSAGES))
+        .skip(kept.len().saturating_sub(limit))
         .map(|message| match message.role {
             MessageRole::User => Message::user(message.content.clone()),
             _ => Message::assistant(message.content.clone()),
@@ -3906,6 +3919,26 @@ mod tests {
                 Message::assistant("a1"),
             ]
         );
+    }
+
+    #[test]
+    fn capped_history_respects_a_custom_limit() {
+        let messages: Vec<DisplayMessage> = (0..10)
+            .map(|i| DisplayMessage {
+                role: if i % 2 == 0 {
+                    MessageRole::User
+                } else {
+                    MessageRole::Assistant
+                },
+                content: format!("c{i}"),
+                timestamp: "00:00 UTC".to_owned(),
+            })
+            .collect();
+        let replayed = capped_history_request_messages(&messages, 4);
+        assert_eq!(replayed.len(), 4);
+        assert_eq!(replayed.first().unwrap().role, "user");
+        assert_eq!(replayed.first().unwrap().content, "c6");
+        assert_eq!(replayed.last().unwrap().content, "c9");
     }
 
     #[test]
