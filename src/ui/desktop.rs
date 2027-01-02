@@ -19,7 +19,9 @@ use eframe::egui::{
 };
 
 use crate::core::chat::{ChatError, ChatProvider, ChatService, Message, StreamCompletion};
-use crate::core::memory::{self, NoteContext, VaultNote};
+use crate::core::memory::{
+    self, DesktopHistory, NoteContext, StoredMessage, StoredMessageRole, VaultNote,
+};
 use crate::providers::openai_compat::{
     CompatibilityReport, CompatibilityStatus, ConnectionConfig, OpenAiCompatProvider,
     ProviderPreset, ReasoningEffort, DEFAULT_SYSTEM_PROMPT,
@@ -390,10 +392,48 @@ enum MessageRole {
     Error,
 }
 
+impl MessageRole {
+    fn as_stored(self) -> StoredMessageRole {
+        match self {
+            Self::User => StoredMessageRole::User,
+            Self::Assistant => StoredMessageRole::Assistant,
+            Self::Error => StoredMessageRole::Error,
+        }
+    }
+
+    fn from_stored(role: StoredMessageRole) -> Self {
+        match role {
+            StoredMessageRole::User => Self::User,
+            StoredMessageRole::Assistant => Self::Assistant,
+            StoredMessageRole::Error => Self::Error,
+        }
+    }
+}
+
 struct DisplayMessage {
     role: MessageRole,
     content: String,
     timestamp: String,
+}
+
+fn display_from_stored(message: StoredMessage) -> (DisplayMessage, Option<String>) {
+    (
+        DisplayMessage {
+            role: MessageRole::from_stored(message.role),
+            content: message.content,
+            timestamp: message.timestamp,
+        },
+        message.metadata,
+    )
+}
+
+fn stored_from_display(message: &DisplayMessage, metadata: Option<&str>) -> StoredMessage {
+    StoredMessage {
+        role: message.role.as_stored(),
+        content: message.content.clone(),
+        timestamp: message.timestamp.clone(),
+        metadata: metadata.map(str::to_owned),
+    }
 }
 
 struct ActiveStream {
@@ -563,6 +603,7 @@ struct DesktopApp {
     discovered_models: Vec<String>,
     copied_message: Option<(usize, Instant)>,
     copied_code: Option<(usize, Instant)>,
+    history_path: Option<PathBuf>,
 }
 
 impl DesktopApp {
@@ -573,6 +614,26 @@ impl DesktopApp {
         initial_config: ConnectionConfig,
         status_label: &str,
         status_detail: &str,
+    ) -> Self {
+        Self::new_with_history_path(
+            command_tx,
+            event_tx,
+            event_rx,
+            initial_config,
+            status_label,
+            status_detail,
+            Some(memory::default_desktop_history_path()),
+        )
+    }
+
+    fn new_with_history_path(
+        command_tx: Sender<WorkerCommand>,
+        event_tx: Sender<WorkerEvent>,
+        event_rx: Receiver<WorkerEvent>,
+        initial_config: ConnectionConfig,
+        status_label: &str,
+        status_detail: &str,
+        history_path: Option<PathBuf>,
     ) -> Self {
         let resolved_label = if status_label.eq_ignore_ascii_case("offline") {
             "Offline Echo".to_owned()
@@ -588,18 +649,38 @@ impl DesktopApp {
         } else {
             status_detail.to_owned()
         };
+        let mut messages = vec![DisplayMessage {
+            role: MessageRole::Assistant,
+            content: "Hello! J.A.R.V.I.S. is ready.".to_owned(),
+            timestamp: current_timestamp_utc(),
+        }];
+        let mut message_metadata = vec![None];
+        let mut coding_messages = Vec::new();
+        let mut coding_metadata = Vec::new();
+        if let Some(path) = history_path.as_deref() {
+            if let Some(stored) = memory::load_desktop_history(path) {
+                messages.clear();
+                message_metadata.clear();
+                for message in stored.assistant {
+                    let (display, metadata) = display_from_stored(message);
+                    messages.push(display);
+                    message_metadata.push(metadata);
+                }
+                for message in stored.coding {
+                    let (display, metadata) = display_from_stored(message);
+                    coding_messages.push(display);
+                    coding_metadata.push(metadata);
+                }
+            }
+        }
         Self {
             command_tx,
             event_tx,
             event_rx,
-            messages: vec![DisplayMessage {
-                role: MessageRole::Assistant,
-                content: "Hello! J.A.R.V.I.S. is ready.".to_owned(),
-                timestamp: current_timestamp_utc(),
-            }],
-            message_metadata: vec![None],
-            coding_messages: Vec::new(),
-            coding_metadata: Vec::new(),
+            messages,
+            message_metadata,
+            coding_messages,
+            coding_metadata,
             coding: CodingWorkspace::default(),
             memory: MemoryWorkspace::default(),
             boot: BootSplash::new(),
@@ -626,6 +707,7 @@ impl DesktopApp {
             discovered_models: Vec::new(),
             copied_message: None,
             copied_code: None,
+            history_path,
         }
     }
 
@@ -657,6 +739,42 @@ impl DesktopApp {
                 self.coding_metadata.push(metadata);
             }
         }
+        self.persist_history();
+    }
+
+    fn persist_history(&self) {
+        let Some(path) = self.history_path.as_deref() else {
+            return;
+        };
+        let history = DesktopHistory {
+            assistant: self
+                .messages
+                .iter()
+                .enumerate()
+                .map(|(index, message)| {
+                    stored_from_display(
+                        message,
+                        self.message_metadata
+                            .get(index)
+                            .and_then(|metadata| metadata.as_deref()),
+                    )
+                })
+                .collect(),
+            coding: self
+                .coding_messages
+                .iter()
+                .enumerate()
+                .map(|(index, message)| {
+                    stored_from_display(
+                        message,
+                        self.coding_metadata
+                            .get(index)
+                            .and_then(|metadata| metadata.as_deref()),
+                    )
+                })
+                .collect(),
+        };
+        let _ = memory::save_desktop_history(path, &history);
     }
 
     fn stream_matches(&self, request_id: u64, target: RequestTarget) -> bool {
@@ -1140,6 +1258,7 @@ impl DesktopApp {
         self.coding.error = None;
         self.coding.copied = None;
         self.stream_text.clear();
+        self.persist_history();
     }
 
     fn clear_chat(&mut self) {
@@ -1154,6 +1273,7 @@ impl DesktopApp {
         self.scroll_to_bottom = true;
         self.show_jump_to_bottom = false;
         self.focus_composer = true;
+        self.persist_history();
     }
 
     fn toggle_thinking(&mut self) {
@@ -3854,6 +3974,47 @@ impl eframe::App for DesktopApp {
 mod tests {
     use super::*;
 
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            use std::sync::atomic::AtomicU64;
+            use std::time::{SystemTime, UNIX_EPOCH};
+            static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0);
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "jarvis-desktop-{}-{nonce}-{id}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn test_app_with_history(path: Option<PathBuf>) -> DesktopApp {
+        let (command_tx, _command_rx) = mpsc::channel();
+        let (event_tx, event_rx) = mpsc::channel();
+        DesktopApp::new_with_history_path(
+            command_tx,
+            event_tx,
+            event_rx,
+            ConnectionConfig::offline(),
+            "offline",
+            "local echo",
+            path,
+        )
+    }
+
     #[test]
     fn boot_progress_and_status_cover_the_five_second_launch() {
         assert_eq!(boot_progress(Duration::ZERO), 0.0);
@@ -4073,13 +4234,14 @@ mod tests {
     fn assistant_and_coding_request_targets_are_isolated() {
         let (command_tx, _command_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
-        let mut app = DesktopApp::new(
+        let mut app = DesktopApp::new_with_history_path(
             command_tx,
             event_tx,
             event_rx,
             ConnectionConfig::offline(),
             "offline",
             "local echo",
+            None,
         );
         app.push_target_message(
             RequestTarget::Assistant,
@@ -4107,5 +4269,83 @@ mod tests {
         assert!(app.stream_matches(42, RequestTarget::Coding));
         assert!(!app.stream_matches(42, RequestTarget::Assistant));
         assert!(!app.stream_matches(41, RequestTarget::Coding));
+    }
+
+    #[test]
+    fn desktop_history_loads_saved_transcripts_on_startup() {
+        let dir = TestDir::new();
+        let path = dir.0.join("desktop_history.json");
+        let mut app = test_app_with_history(Some(path.clone()));
+        app.push_target_message(
+            RequestTarget::Assistant,
+            MessageRole::User,
+            "assistant prompt".to_owned(),
+            Some("first".to_owned()),
+        );
+        app.push_target_message(
+            RequestTarget::Coding,
+            MessageRole::Assistant,
+            "coding reply".to_owned(),
+            Some("second".to_owned()),
+        );
+        drop(app);
+
+        let reopened = test_app_with_history(Some(path));
+        assert_eq!(reopened.messages.len(), 2);
+        assert_eq!(reopened.messages[1].content, "assistant prompt");
+        assert_eq!(reopened.message_metadata[1].as_deref(), Some("first"));
+        assert_eq!(reopened.coding_messages.len(), 1);
+        assert_eq!(reopened.coding_messages[0].content, "coding reply");
+        assert_eq!(reopened.coding_metadata[0].as_deref(), Some("second"));
+    }
+
+    #[test]
+    fn clear_wipes_persisted_state_for_each_tab() {
+        let dir = TestDir::new();
+        let path = dir.0.join("desktop_history.json");
+        let mut app = test_app_with_history(Some(path.clone()));
+        app.push_target_message(
+            RequestTarget::Assistant,
+            MessageRole::User,
+            "assistant prompt".to_owned(),
+            None,
+        );
+        app.push_target_message(
+            RequestTarget::Coding,
+            MessageRole::User,
+            "keep until coding clear".to_owned(),
+            None,
+        );
+
+        app.clear_chat();
+        let after_chat_clear = memory::load_desktop_history(&path).unwrap();
+        assert!(after_chat_clear.assistant.is_empty());
+        assert_eq!(after_chat_clear.coding.len(), 1);
+
+        app.clear_coding();
+        let after_both_clear = memory::load_desktop_history(&path).unwrap();
+        assert!(after_both_clear.assistant.is_empty());
+        assert!(after_both_clear.coding.is_empty());
+        drop(app);
+
+        let reopened = test_app_with_history(Some(path));
+        assert!(reopened.messages.is_empty());
+        assert!(reopened.coding_messages.is_empty());
+    }
+
+    #[test]
+    fn missing_or_corrupt_history_uses_fresh_defaults() {
+        let dir = TestDir::new();
+        let path = dir.0.join("desktop_history.json");
+        let missing = test_app_with_history(Some(path.clone()));
+        assert_eq!(missing.messages.len(), 1);
+        assert_eq!(missing.messages[0].content, "Hello! J.A.R.V.I.S. is ready.");
+        assert!(missing.coding_messages.is_empty());
+
+        std::fs::write(&path, "not json").unwrap();
+        let corrupt = test_app_with_history(Some(path));
+        assert_eq!(corrupt.messages.len(), 1);
+        assert_eq!(corrupt.messages[0].content, "Hello! J.A.R.V.I.S. is ready.");
+        assert!(corrupt.coding_messages.is_empty());
     }
 }
